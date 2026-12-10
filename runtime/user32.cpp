@@ -1,0 +1,949 @@
+// USER32: an emulated window system for MFC and the game. Windows are records with a window procedure in guest code;
+// messages go through per-thread queues; nothing is drawn (the picture comes from the render driver). MFC creates
+// its frame window through a CBT hook and subclasses it, so hooks, window longs and properties behave as on Windows.
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <unistd.h>
+
+#include "rt.h"
+#include "user32.h"
+
+#define U "USER32.dll"
+using namespace rt;
+
+namespace
+{
+struct WndClass { std::string name; uint32_t proc = 0, style = 0, clsExtra = 0, wndExtra = 0, inst = 0, icon = 0, cursor = 0, brush = 0, menu = 0, iconSm = 0; uint16_t atom = 0; };
+struct Wnd
+{
+	uint32_t hwnd = 0, proc = 0, style = 0, exStyle = 0, parent = 0, owner = 0, id = 0, inst = 0, userData = 0, tid = 0, menu = 0;
+	std::string cls, text;
+	int x = 0, y = 0, w = 0, h = 0;
+	bool visible = false, enabled = true, destroyed = false;
+	std::vector<uint8_t> extra;
+	std::map<std::string, uint32_t> props;
+};
+struct Msg { uint32_t hwnd, msg, w, l, time; };
+struct Queue { std::deque<Msg> q; bool quit = false; uint32_t quitCode = 0; std::condition_variable cv; };
+struct Timer { uint32_t hwnd, id, ms, proc; uint64_t next; uint32_t tid; };
+struct Hook { int type; uint32_t proc, tid; };
+
+std::recursive_mutex mu;   // recursive: window procedures run with it released, but helpers nest
+std::map<std::string, WndClass> classes;   // lower-case name
+std::map<uint32_t, Wnd> wnds;
+std::map<uint32_t, Queue> queues;          // by thread id
+std::vector<Timer> timers;
+std::map<uint32_t, Hook> hooks;
+uint32_t nextHwnd = 0x00010020, nextHook = 0x00070010;
+uint16_t nextAtom = 0xc100;
+uint32_t focus = 0, active = 0, capture = 0;
+std::map<std::string, uint32_t> registeredMsgs;
+uint32_t nextRegMsg = 0xc000;
+int cursorX = 0, cursorY = 0;
+uint32_t lastMsgTime = 0, lastMsgPos = 0;
+
+constexpr uint32_t kDesktop = 0x00010010;
+std::string lower(std::string s) { for (auto& ch : s) ch = (char)tolower((unsigned char)ch); return s; }
+uint32_t now() { return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+CPU* cpu() { return thisThread().cpu; }
+Wnd* wnd(uint32_t h) { auto it = wnds.find(h); return it == wnds.end() || it->second.destroyed ? nullptr : &it->second; }
+// a class name argument: an atom (< 0x10000) or a string
+std::string className(uint32_t p)
+{
+	if (p >= 0x10000) return gstr(p);
+	for (auto& [k, c] : classes) if (c.atom == p) return c.name;
+	return "#" + std::to_string(p);
+}
+const WndClass* classOf(const std::string& n) { auto it = classes.find(lower(n)); return it == classes.end() ? nullptr : &it->second; }
+}
+
+namespace user32
+{
+int screenW = 1280, screenH = 720;   // set by the platform layer (the phone's screen)
+
+uint32_t callProc(uint32_t proc, uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l)
+{
+	if (!proc) return 0;
+	return callGuestRet(cpu(), proc, {hwnd, msg, w, l}, 16);
+}
+uint32_t send(uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l)
+{
+	uint32_t proc;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* x = wnd(hwnd);
+		if (!x) return 0;
+		proc = x->proc;
+	}
+	return callProc(proc, hwnd, msg, w, l);
+}
+void post(uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	uint32_t tid = 0;
+	if (Wnd* x = wnd(hwnd)) tid = x->tid;
+	else if (!hwnd && !queues.empty()) tid = queues.begin()->first;
+	if (!tid) return;
+	Queue& q = queues[tid];
+	q.q.push_back({hwnd, msg, w, l, now()});
+	q.cv.notify_all();
+}
+uint32_t mainWindow()
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	for (auto& [h, x] : wnds) if (!x.destroyed && !x.parent && x.visible) return h;
+	return 0;
+}
+void setCursorPos(int x, int y) { cursorX = x; cursorY = y; }
+}
+
+using user32::send;
+
+// ---- classes
+static uint32_t registerClass(const WndClass& wc)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	std::string k = lower(wc.name);
+	if (classes.count(k)) { setLastError(1410); return 0; }   // ERROR_CLASS_ALREADY_EXISTS
+	WndClass c = wc;
+	c.atom = nextAtom++;
+	classes[k] = c;
+	return c.atom;
+}
+// WNDCLASSA: style, proc, clsExtra, wndExtra, inst, icon, cursor, brush, menuName, className
+IMP_STD(U, RegisterClassA, 1)
+{
+	uint32_t p = ARG(0);
+	WndClass wc;
+	wc.style = guest::load<uint32_t>(p); wc.proc = guest::load<uint32_t>(p + 4); wc.clsExtra = guest::load<uint32_t>(p + 8); wc.wndExtra = guest::load<uint32_t>(p + 12);
+	wc.inst = guest::load<uint32_t>(p + 16); wc.icon = guest::load<uint32_t>(p + 20); wc.cursor = guest::load<uint32_t>(p + 24); wc.brush = guest::load<uint32_t>(p + 28);
+	wc.menu = guest::load<uint32_t>(p + 32); wc.name = className(guest::load<uint32_t>(p + 36));
+	SET(registerClass(wc));
+}
+IMP_STD(U, RegisterClassExA, 1)
+{
+	uint32_t p = ARG(0) + 4;   // after cbSize
+	WndClass wc;
+	wc.style = guest::load<uint32_t>(p); wc.proc = guest::load<uint32_t>(p + 4); wc.clsExtra = guest::load<uint32_t>(p + 8); wc.wndExtra = guest::load<uint32_t>(p + 12);
+	wc.inst = guest::load<uint32_t>(p + 16); wc.icon = guest::load<uint32_t>(p + 20); wc.cursor = guest::load<uint32_t>(p + 24); wc.brush = guest::load<uint32_t>(p + 28);
+	wc.menu = guest::load<uint32_t>(p + 32); wc.name = className(guest::load<uint32_t>(p + 36)); wc.iconSm = guest::load<uint32_t>(p + 40);
+	SET(registerClass(wc));
+}
+IMP_STD(U, UnregisterClassA, 2) { std::lock_guard<std::recursive_mutex> g(mu); SET(classes.erase(lower(className(ARG(0)))) ? 1 : 0); }
+static bool classInfo(const std::string& n, uint32_t p, bool ex)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	const WndClass* c = classOf(n);
+	// MFC asks for the system classes it derives from (#32770 dialogs, buttons...): report them with DefWindowProc
+	static const std::set<std::string> system = {"#32770", "button", "edit", "static", "listbox", "combobox", "scrollbar", "mdiclient", "afxwnd71", "afxwnd71s"};
+	if (!c && !system.count(lower(n))) { setLastError(1411); return false; }   // ERROR_CLASS_DOES_NOT_EXIST
+	uint32_t o = ex ? 4 : 0;
+	memset(guest::host(p + o), 0, 40);
+	if (c)
+	{
+		guest::store<uint32_t>(p + o, c->style); guest::store<uint32_t>(p + o + 4, c->proc); guest::store<uint32_t>(p + o + 8, c->clsExtra);
+		guest::store<uint32_t>(p + o + 12, c->wndExtra); guest::store<uint32_t>(p + o + 16, c->inst); guest::store<uint32_t>(p + o + 20, c->icon);
+		guest::store<uint32_t>(p + o + 24, c->cursor); guest::store<uint32_t>(p + o + 28, c->brush);
+	}
+	else guest::store<uint32_t>(p + o + 4, imports::bind(U, "DefWindowProcA"));
+	return true;
+}
+IMP_STD(U, GetClassInfoA, 3) { SET(classInfo(className(ARG(1)), ARG(2), false)); }
+IMP_STD(U, GetClassInfoExA, 3) { SET(classInfo(className(ARG(1)), ARG(2), true)); }
+IMP_STD(U, GetClassNameA, 3)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	if (!x || !ARG(2)) { SET(0); return; }
+	SET(putStr(ARG(1), x->cls.substr(0, ARG(2) - 1)));
+}
+IMP_STD(U, GetClassLongA, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	const WndClass* cl = x ? classOf(x->cls) : nullptr;
+	int32_t i = (int32_t)ARG(1);
+	if (!cl) { SET(0); return; }
+	switch (i)
+	{
+	case -24: SET(cl->proc); return;          // GCL_WNDPROC
+	case -26: SET(cl->style); return;         // GCL_STYLE
+	case -10: SET(cl->brush); return;         // GCL_HBRBACKGROUND
+	case -12: SET(cl->cursor); return;        // GCL_HCURSOR
+	case -14: SET(cl->icon); return;          // GCL_HICON
+	case -34: SET(cl->iconSm); return;        // GCL_HICONSM
+	case -32: SET(cl->atom); return;          // GCW_ATOM
+	}
+	SET(0);
+}
+
+// ---- hooks (MFC: WH_CBT while creating windows, WH_MSGFILTER; the game: keyboard hooks)
+IMP_STD(U, SetWindowsHookExA, 4)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	uint32_t h = nextHook++;
+	hooks[h] = {(int)ARG(0), ARG(1), ARG(3) ? ARG(3) : thisThread().tid};
+	log("SetWindowsHookExA(type %d, proc %08x, thread %u) -> %08x", (int)ARG(0), ARG(1), ARG(3), h);
+	SET(h);
+}
+IMP_STD(U, UnhookWindowsHookEx, 1) { std::lock_guard<std::recursive_mutex> g(mu); SET(hooks.erase(ARG(0)) ? 1 : 0); }
+IMP_STD(U, CallNextHookEx, 4) { SET(0); }
+static uint32_t callHook(int type, uint32_t code, uint32_t w, uint32_t l)
+{
+	std::vector<uint32_t> procs;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		for (auto& [h, k] : hooks) if (k.type == type && k.tid == thisThread().tid) procs.push_back(k.proc);
+	}
+	uint32_t r = 0;
+	for (auto it = procs.rbegin(); it != procs.rend(); ++it) r = callGuestRet(cpu(), *it, {code, w, l}, 12);
+	return r;
+}
+
+// ---- windows
+static bool child(const Wnd& x) { return (x.style & 0x40000000u) != 0; }   // WS_CHILD
+static void createWindow(CPU* c, uint32_t exStyle, const std::string& cls, const std::string& title, uint32_t style, int x, int y, int w, int h,
+	uint32_t parent, uint32_t menu, uint32_t inst, uint32_t param)
+{
+	uint32_t hwnd;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		const WndClass* wc = classOf(cls);
+		Wnd nw;
+		hwnd = nextHwnd;
+		nextHwnd += 4;
+		nw.hwnd = hwnd; nw.cls = wc ? wc->name : cls; nw.text = title; nw.style = style; nw.exStyle = exStyle;
+		nw.parent = (style & 0x40000000u) ? parent : 0; nw.owner = (style & 0x40000000u) ? 0 : parent;
+		nw.id = (style & 0x40000000u) ? menu : 0; nw.menu = (style & 0x40000000u) ? 0 : menu; nw.inst = inst; nw.tid = thisThread().tid;
+		nw.proc = wc ? wc->proc : imports::bind(U, "DefWindowProcA");
+		nw.extra.assign(wc ? wc->wndExtra : 0, 0);
+		if ((int32_t)x == (int32_t)0x80000000) { x = 0; y = 0; }   // CW_USEDEFAULT
+		if ((int32_t)w == (int32_t)0x80000000) { w = user32::screenW; h = user32::screenH; }
+		nw.x = x; nw.y = y; nw.w = w; nw.h = h;
+		wnds[hwnd] = nw;
+		queues[nw.tid];
+		if (!wc) log("CreateWindowEx: class '%s' is not registered (window %08x uses DefWindowProc)", cls.c_str(), hwnd);
+	}
+	// CREATESTRUCTA on the guest stack: param, inst, menu, parent, cy, cx, y, x, style, name, class, exStyle
+	uint32_t cs = c->r[ESP] - 0x200;
+	uint32_t name = cs + 0x40, clsStr = cs + 0x140;
+	putStr(name, title.substr(0, 250));
+	putStr(clsStr, cls.substr(0, 120));
+	uint32_t v[12] = {param, inst, menu, parent, (uint32_t)h, (uint32_t)w, (uint32_t)y, (uint32_t)x, style, name, clsStr, exStyle};
+	for (int i = 0; i < 12; i++) guest::store<uint32_t>(cs + 4 * i, v[i]);
+	uint32_t cbt = cs + 0x30;   // CBT_CREATEWND {lpcs, hwndInsertAfter}
+	guest::store<uint32_t>(cbt, cs);
+	guest::store<uint32_t>(cbt + 4, 0);
+	uint32_t saveEsp = c->r[ESP];
+	c->r[ESP] = cs - 16;   // the structures stay below the caller's frame while guest code runs
+	bool ok = true;
+	if (callHook(5, 3, hwnd, cbt)) ok = false;   // WH_CBT / HCBT_CREATEWND: nonzero vetoes
+	if (ok && !send(hwnd, 0x0081, 0, cs)) ok = false;                // WM_NCCREATE
+	if (ok && (int32_t)send(hwnd, 0x0001, 0, cs) == -1) ok = false;  // WM_CREATE
+	c->r[ESP] = saveEsp;
+	if (!ok)
+	{
+		log("CreateWindowEx '%s' (%s): refused by the window procedure", title.c_str(), cls.c_str());
+		std::lock_guard<std::recursive_mutex> g(mu);
+		wnds.erase(hwnd);
+		SET(0);
+		return;
+	}
+	Wnd snap;
+	{ std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x2 = wnd(hwnd)) snap = *x2; }
+	send(hwnd, 0x0005, 0, (uint32_t)(snap.w & 0xffff) | (uint32_t)snap.h << 16);   // WM_SIZE
+	send(hwnd, 0x0003, 0, (uint32_t)(snap.x & 0xffff) | (uint32_t)(snap.y & 0xffff) << 16);   // WM_MOVE
+	if (style & 0x10000000u)   // WS_VISIBLE
+	{
+		{ std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x2 = wnd(hwnd)) x2->visible = true; }
+		send(hwnd, 0x0018, 1, 0);   // WM_SHOWWINDOW
+	}
+	log("CreateWindowEx '%s' (%s) style %08x %dx%d parent %08x -> %08x", title.c_str(), cls.c_str(), style, w, h, parent, hwnd);
+	SET(hwnd);
+}
+IMP_STD(U, CreateWindowExA, 12)
+{
+	createWindow(c, ARG(0), className(ARG(1)), ARG(2) ? gstr(ARG(2)) : "", ARG(3), (int)ARG(4), (int)ARG(5), (int)ARG(6), (int)ARG(7), ARG(8), ARG(9), ARG(10), ARG(11));
+}
+static void destroy(uint32_t h)
+{
+	std::vector<uint32_t> kids;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		if (!wnd(h)) return;
+		for (auto& [k, x] : wnds) if (!x.destroyed && (x.parent == h || x.owner == h)) kids.push_back(k);
+	}
+	send(h, 0x0002, 0, 0);   // WM_DESTROY
+	for (uint32_t k : kids) destroy(k);
+	send(h, 0x0082, 0, 0);   // WM_NCDESTROY
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (Wnd* x = wnd(h)) x->destroyed = true;
+	if (focus == h) focus = 0;
+	if (active == h) active = 0;
+	if (capture == h) capture = 0;
+}
+IMP_STD(U, DestroyWindow, 1) { destroy(ARG(0)); SET(1); }
+IMP_STD(U, IsWindow, 1) { std::lock_guard<std::recursive_mutex> g(mu); SET(wnd(ARG(0)) || ARG(0) == kDesktop ? 1 : 0); }
+IMP_STD(U, IsWindowVisible, 1) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); SET(x && x->visible); }
+IMP_STD(U, IsWindowEnabled, 1) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); SET(x && x->enabled); }
+IMP_STD(U, EnableWindow, 2)
+{
+	bool was;
+	{ std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); if (!x) { SET(0); return; } was = !x->enabled; x->enabled = ARG(1) != 0; }
+	send(ARG(0), 0x000a, ARG(1), 0);   // WM_ENABLE
+	SET(was);
+}
+IMP_STD(U, ShowWindow, 2)
+{
+	bool was, now;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* x = wnd(ARG(0));
+		if (!x) { SET(0); return; }
+		was = x->visible;
+		now = ARG(1) != 0;   // SW_HIDE = 0, everything else shows
+		x->visible = now;
+		if (now && !child(*x)) active = ARG(0);
+	}
+	if (was != now) send(ARG(0), 0x0018, now, 0);   // WM_SHOWWINDOW
+	SET(was);
+}
+IMP_STD(U, ShowOwnedPopups, 2) { SET(1); }
+IMP_STD(U, UpdateWindow, 1) { SET(1); }
+IMP_STD(U, RedrawWindow, 4) { SET(1); }
+IMP_STD(U, InvalidateRect, 3) { SET(1); }
+IMP_STD(U, InvalidateRgn, 3) { SET(1); }
+IMP_STD(U, ValidateRect, 2) { SET(1); }
+IMP_STD(U, LockWindowUpdate, 1) { SET(1); }
+IMP_STD(U, SetWindowRgn, 3) { SET(1); }
+static void moveWnd(uint32_t h, int x, int y, int w, int hh, bool move, bool size)
+{
+	Wnd snap;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* p = wnd(h);
+		if (!p) return;
+		if (move) { p->x = x; p->y = y; }
+		if (size) { p->w = w; p->h = hh; }
+		snap = *p;
+	}
+	if (size) send(h, 0x0005, 0, (uint32_t)(snap.w & 0xffff) | (uint32_t)snap.h << 16);
+	if (move) send(h, 0x0003, 0, (uint32_t)(snap.x & 0xffff) | (uint32_t)(snap.y & 0xffff) << 16);
+}
+// SetWindowPos(hwnd, after, x, y, cx, cy, flags): SWP_NOSIZE 1, NOMOVE 2, SHOWWINDOW 0x40, HIDEWINDOW 0x80
+IMP_STD(U, SetWindowPos, 7)
+{
+	uint32_t f = ARG(6);
+	moveWnd(ARG(0), (int)ARG(2), (int)ARG(3), (int)ARG(4), (int)ARG(5), !(f & 2), !(f & 1));
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (Wnd* x = wnd(ARG(0))) { if (f & 0x40) x->visible = true; if (f & 0x80) x->visible = false; }
+	SET(1);
+}
+IMP_STD(U, MoveWindow, 6) { moveWnd(ARG(0), (int)ARG(1), (int)ARG(2), (int)ARG(3), (int)ARG(4), true, true); SET(1); }
+IMP_STD(U, BeginDeferWindowPos, 1) { SET(0x00090001); }
+IMP_STD(U, DeferWindowPos, 8) { moveWnd(ARG(1), (int)ARG(3), (int)ARG(4), (int)ARG(5), (int)ARG(6), !(ARG(7) & 2), !(ARG(7) & 1)); SET(ARG(0)); }
+IMP_STD(U, EndDeferWindowPos, 1) { SET(1); }
+IMP_STD(U, BringWindowToTop, 1) { SET(1); }
+static void storeRect(uint32_t p, int l, int t, int r, int b) { guest::store<int32_t>(p, l); guest::store<int32_t>(p + 4, t); guest::store<int32_t>(p + 8, r); guest::store<int32_t>(p + 12, b); }
+IMP_STD(U, GetWindowRect, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (ARG(0) == kDesktop || !ARG(0)) { storeRect(ARG(1), 0, 0, user32::screenW, user32::screenH); SET(1); return; }
+	Wnd* x = wnd(ARG(0));
+	if (!x) { SET(0); return; }
+	storeRect(ARG(1), x->x, x->y, x->x + x->w, x->y + x->h);
+	SET(1);
+}
+IMP_STD(U, GetClientRect, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (ARG(0) == kDesktop || !ARG(0)) { storeRect(ARG(1), 0, 0, user32::screenW, user32::screenH); SET(1); return; }
+	Wnd* x = wnd(ARG(0));
+	if (!x) { SET(0); return; }
+	storeRect(ARG(1), 0, 0, x->w, x->h);   // no borders or caption: the client area is the window
+	SET(1);
+}
+// client <-> screen: windows have no frame, children are offset by their parents' positions
+static void origin(uint32_t h, int& ox, int& oy)
+{
+	ox = oy = 0;
+	for (int d = 0; d < 32; d++)
+	{
+		Wnd* x = wnd(h);
+		if (!x) return;
+		ox += x->x; oy += x->y;
+		if (!child(*x)) return;
+		h = x->parent;
+	}
+}
+IMP_STD(U, ClientToScreen, 2) { std::lock_guard<std::recursive_mutex> g(mu); int ox, oy; origin(ARG(0), ox, oy); guest::store<int32_t>(ARG(1), guest::load<int32_t>(ARG(1)) + ox); guest::store<int32_t>(ARG(1) + 4, guest::load<int32_t>(ARG(1) + 4) + oy); SET(1); }
+IMP_STD(U, ScreenToClient, 2) { std::lock_guard<std::recursive_mutex> g(mu); int ox, oy; origin(ARG(0), ox, oy); guest::store<int32_t>(ARG(1), guest::load<int32_t>(ARG(1)) - ox); guest::store<int32_t>(ARG(1) + 4, guest::load<int32_t>(ARG(1) + 4) - oy); SET(1); }
+IMP_STD(U, MapWindowPoints, 4)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	int fx, fy, tx, ty;
+	origin(ARG(0), fx, fy); origin(ARG(1), tx, ty);
+	int dx = fx - tx, dy = fy - ty;
+	for (uint32_t i = 0; i < ARG(3); i++) { guest::store<int32_t>(ARG(2) + 8 * i, guest::load<int32_t>(ARG(2) + 8 * i) + dx); guest::store<int32_t>(ARG(2) + 8 * i + 4, guest::load<int32_t>(ARG(2) + 8 * i + 4) + dy); }
+	SET((uint32_t)(dx & 0xffff) | (uint32_t)(dy & 0xffff) << 16);
+}
+IMP_STD(U, AdjustWindowRectEx, 4) { SET(1); }
+IMP_STD(U, GetWindowPlacement, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	uint32_t p = ARG(1);
+	memset(guest::host(p + 4), 0, 40);
+	guest::store<uint32_t>(p + 8, x && x->visible ? 1 : 0);
+	if (x) storeRect(p + 28, x->x, x->y, x->x + x->w, x->y + x->h);
+	SET(x ? 1 : 0);
+}
+IMP_STD(U, SetWindowPlacement, 2) { SET(1); }
+IMP_STD(U, IsIconic, 1) { SET(0); }
+IMP_STD(U, IsZoomed, 1) { SET(0); }
+IMP_STD(U, GetParent, 1) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); SET(x ? (child(*x) ? x->parent : x->owner) : 0); }
+IMP_STD(U, SetParent, 2) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); if (!x) { SET(0); return; } uint32_t old = x->parent; x->parent = ARG(1); SET(old); }
+IMP_STD(U, IsChild, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	uint32_t h = ARG(1);
+	for (int d = 0; d < 32; d++) { Wnd* x = wnd(h); if (!x || !child(*x)) break; if (x->parent == ARG(0)) { SET(1); return; } h = x->parent; }
+	SET(0);
+}
+// GetWindow(hwnd, cmd): GW_HWNDFIRST 0, LAST 1, NEXT 2, PREV 3, OWNER 4, CHILD 5
+IMP_STD(U, GetWindow, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	uint32_t cmd = ARG(1);
+	if (cmd == 4) { SET(x ? x->owner : 0); return; }
+	uint32_t parent = cmd == 5 ? ARG(0) : (x ? (child(*x) ? x->parent : 0) : 0);
+	std::vector<uint32_t> sib;
+	for (auto& [h, w] : wnds) if (!w.destroyed && (cmd == 5 ? (child(w) && w.parent == parent) : (child(w) ? w.parent == parent : (!parent && !child(w))))) sib.push_back(h);
+	if (sib.empty()) { SET(0); return; }
+	if (cmd == 5 || cmd == 0) { SET(sib.front()); return; }
+	if (cmd == 1) { SET(sib.back()); return; }
+	auto it = std::find(sib.begin(), sib.end(), ARG(0));
+	if (it == sib.end()) { SET(0); return; }
+	if (cmd == 2) { SET(++it == sib.end() ? 0 : *it); return; }
+	SET(it == sib.begin() ? 0 : *--it);
+}
+IMP_STD(U, GetTopWindow, 1) { std::lock_guard<std::recursive_mutex> g(mu); for (auto& [h, w] : wnds) if (!w.destroyed && child(w) && w.parent == ARG(0)) { SET(h); return; } SET(0); }
+IMP_STD(U, GetLastActivePopup, 1) { SET(ARG(0)); }
+IMP_STD(U, GetDesktopWindow, 0) { SET(kDesktop); }
+IMP_STD(U, GetDlgCtrlID, 1) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); SET(x ? x->id : 0); }
+IMP_STD(U, GetDlgItem, 2) { std::lock_guard<std::recursive_mutex> g(mu); for (auto& [h, w] : wnds) if (!w.destroyed && child(w) && w.parent == ARG(0) && w.id == ARG(1)) { SET(h); return; } SET(0); }
+IMP_STD(U, FindWindowA, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	std::string cls = ARG(0) ? lower(className(ARG(0))) : "", title = ARG(1) ? gstr(ARG(1)) : "";
+	for (auto& [h, w] : wnds)
+		if (!w.destroyed && !child(w) && (!ARG(0) || lower(w.cls) == cls) && (!ARG(1) || w.text == title)) { SET(h); return; }
+	SET(0);
+}
+IMP_STD(U, EnumChildWindows, 3)
+{
+	std::vector<uint32_t> kids;
+	{ std::lock_guard<std::recursive_mutex> g(mu); for (auto& [h, w] : wnds) if (!w.destroyed && child(w) && w.parent == ARG(0)) kids.push_back(h); }
+	for (uint32_t k : kids) if (!callGuestRet(c, ARG(1), {k, ARG(2)}, 8)) break;
+	SET(1);
+}
+IMP_STD(U, WindowFromPoint, 2) { SET(user32::mainWindow()); }
+IMP_STD(U, WindowFromDC, 1) { SET(user32::mainWindow()); }
+IMP_STD(U, GetWindowThreadProcessId, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	if (ARG(1)) guest::store<uint32_t>(ARG(1), (uint32_t)getpid());
+	SET(x ? x->tid : 0);
+}
+// text
+IMP_STD(U, SetWindowTextA, 2) { { std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(ARG(0))) x->text = ARG(1) ? gstr(ARG(1)) : ""; } SET(1); }
+IMP_STD(U, GetWindowTextA, 3)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	if (!x || !ARG(2)) { SET(0); return; }
+	SET(putStr(ARG(1), x->text.substr(0, ARG(2) - 1)));
+}
+IMP_STD(U, GetWindowTextLengthA, 1) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); SET(x ? x->text.size() : 0); }
+// window longs: GWL_WNDPROC -4, HINSTANCE -6, HWNDPARENT -8, ID -12, STYLE -16, EXSTYLE -20, USERDATA -21
+static uint32_t* longOf(Wnd* x, int32_t i)
+{
+	switch (i)
+	{
+	case -4: return &x->proc;
+	case -6: return &x->inst;
+	case -8: return &x->parent;
+	case -12: return &x->id;
+	case -16: return &x->style;
+	case -20: return &x->exStyle;
+	case -21: return &x->userData;
+	}
+	return nullptr;
+}
+IMP_STD(U, GetWindowLongA, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	int32_t i = (int32_t)ARG(1);
+	if (!x) { SET(0); return; }
+	if (uint32_t* p = longOf(x, i)) { SET(*p); return; }
+	if (i >= 0 && (size_t)i + 4 <= x->extra.size()) { uint32_t v; memcpy(&v, &x->extra[i], 4); SET(v); return; }
+	SET(0);
+}
+IMP_STD(U, SetWindowLongA, 3)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	int32_t i = (int32_t)ARG(1);
+	if (!x) { SET(0); return; }
+	if (uint32_t* p = longOf(x, i)) { uint32_t old = *p; *p = ARG(2); SET(old); return; }
+	if (i >= 0 && (size_t)i + 4 <= x->extra.size()) { uint32_t old; memcpy(&old, &x->extra[i], 4); uint32_t v = ARG(2); memcpy(&x->extra[i], &v, 4); SET(old); return; }
+	SET(0);
+}
+IMP_STD(U, SetPropA, 3) { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(ARG(0)); if (!x) { SET(0); return; } x->props[ARG(1) < 0x10000 ? "#" + std::to_string(ARG(1)) : lower(gstr(ARG(1)))] = ARG(2); SET(1); }
+IMP_STD(U, GetPropA, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	if (!x) { SET(0); return; }
+	auto it = x->props.find(ARG(1) < 0x10000 ? "#" + std::to_string(ARG(1)) : lower(gstr(ARG(1))));
+	SET(it == x->props.end() ? 0 : it->second);
+}
+IMP_STD(U, RemovePropA, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(ARG(0));
+	if (!x) { SET(0); return; }
+	std::string k = ARG(1) < 0x10000 ? "#" + std::to_string(ARG(1)) : lower(gstr(ARG(1)));
+	auto it = x->props.find(k);
+	if (it == x->props.end()) { SET(0); return; }
+	uint32_t v = it->second;
+	x->props.erase(it);
+	SET(v);
+}
+IMP_STD(U, SetWindowContextHelpId, 2) { SET(1); }
+
+// focus, activation, capture
+IMP_STD(U, SetFocus, 1)
+{
+	uint32_t old = focus;
+	focus = ARG(0);
+	if (old && old != focus) send(old, 0x0008, focus, 0);   // WM_KILLFOCUS
+	if (focus && old != focus) send(focus, 0x0007, old, 0); // WM_SETFOCUS
+	SET(old);
+}
+IMP_STD(U, GetFocus, 0) { SET(focus); }
+IMP_STD(U, SetActiveWindow, 1) { uint32_t old = active; active = ARG(0); SET(old); }
+IMP_STD(U, GetActiveWindow, 0) { SET(active ? active : user32::mainWindow()); }
+IMP_STD(U, SetForegroundWindow, 1) { active = ARG(0); SET(1); }
+IMP_STD(U, GetForegroundWindow, 0) { SET(active ? active : user32::mainWindow()); }
+IMP_STD(U, SetCapture, 1) { uint32_t old = capture; capture = ARG(0); SET(old); }
+IMP_STD(U, GetCapture, 0) { SET(capture); }
+IMP_STD(U, ReleaseCapture, 0) { capture = 0; SET(1); }
+
+// ---- messages
+IMP_STD(U, SendMessageA, 4) { SET(send(ARG(0), ARG(1), ARG(2), ARG(3))); }
+IMP_STD(U, SendNotifyMessageA, 4) { send(ARG(0), ARG(1), ARG(2), ARG(3)); SET(1); }
+IMP_STD(U, SendDlgItemMessageA, 5)
+{
+	uint32_t h = 0;
+	{ std::lock_guard<std::recursive_mutex> g(mu); for (auto& [k, w] : wnds) if (!w.destroyed && child(w) && w.parent == ARG(0) && w.id == ARG(1)) h = k; }
+	SET(h ? send(h, ARG(2), ARG(3), ARG(4)) : 0);
+}
+IMP_STD(U, CallWindowProcA, 5) { SET(user32::callProc(ARG(0), ARG(1), ARG(2), ARG(3), ARG(4))); }
+IMP_STD(U, InSendMessage, 0) { SET(0); }
+IMP_STD(U, PostMessageA, 4) { user32::post(ARG(0), ARG(1), ARG(2), ARG(3)); SET(1); }
+IMP_STD(U, PostThreadMessageA, 4)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Queue& q = queues[ARG(0)];
+	q.q.push_back({0, ARG(1), ARG(2), ARG(3), now()});
+	q.cv.notify_all();
+	SET(1);
+}
+IMP_STD(U, PostQuitMessage, 1)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Queue& q = queues[thisThread().tid];
+	q.quit = true; q.quitCode = ARG(0);
+	q.cv.notify_all();
+	log("PostQuitMessage(%u)", ARG(0));
+}
+// next message of the calling thread (filters: hwnd, min, max); timers become WM_TIMER; returns false when none
+static bool takeMessage(Msg& out, uint32_t hwnd, uint32_t mn, uint32_t mx, bool remove)
+{
+	Queue& q = queues[thisThread().tid];
+	for (auto it = q.q.begin(); it != q.q.end(); ++it)
+	{
+		if (hwnd && it->hwnd != hwnd) continue;
+		if ((mn || mx) && (it->msg < mn || it->msg > mx)) continue;
+		out = *it;
+		if (remove) q.q.erase(it);
+		return true;
+	}
+	uint64_t t = now();
+	for (auto& tm : timers)
+		if (tm.tid == thisThread().tid && t >= tm.next && (!hwnd || tm.hwnd == hwnd) && (!(mn || mx) || (0x113 >= mn && 0x113 <= mx)))
+		{
+			out = {tm.hwnd, 0x0113, tm.id, tm.proc, (uint32_t)t};
+			if (remove) tm.next = t + std::max<uint32_t>(tm.ms, 10);
+			return true;
+		}
+	if (q.quit && (!(mn || mx) || (0x12 >= mn && 0x12 <= mx)))
+	{
+		out = {0, 0x0012, q.quitCode, 0, (uint32_t)t};   // WM_QUIT
+		if (remove) q.quit = false;
+		return true;
+	}
+	return false;
+}
+static void storeMsg(uint32_t p, const Msg& m)
+{
+	uint32_t v[7] = {m.hwnd, m.msg, m.w, m.l, m.time, (uint32_t)cursorX, (uint32_t)cursorY};
+	for (int i = 0; i < 7; i++) guest::store<uint32_t>(p + 4 * i, v[i]);
+	lastMsgTime = m.time;
+	lastMsgPos = (uint32_t)(cursorX & 0xffff) | (uint32_t)(cursorY & 0xffff) << 16;
+}
+IMP_STD(U, PeekMessageA, 5)
+{
+	Msg m;
+	bool got;
+	{ std::unique_lock<std::recursive_mutex> g(mu); got = takeMessage(m, ARG(1), ARG(2), ARG(3), (ARG(4) & 1) != 0); }
+	if (!got) { std::this_thread::yield(); SET(0); return; }
+	storeMsg(ARG(0), m);
+	SET(1);
+}
+IMP_STD(U, GetMessageA, 4)
+{
+	Msg m;
+	for (;;)
+	{
+		{
+			std::unique_lock<std::recursive_mutex> g(mu);
+			if (takeMessage(m, ARG(1), ARG(2), ARG(3), true)) break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	storeMsg(ARG(0), m);
+	SET(m.msg == 0x0012 ? 0 : 1);
+}
+IMP_STD(U, WaitMessage, 0) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); SET(1); }
+IMP_STD(U, MsgWaitForMultipleObjects, 5)
+{
+	// the game's handles are not watched here: a short nap, then "a message may be there"
+	std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(ARG(3), 2)));
+	SET(ARG(0));   // WAIT_OBJECT_0 + nCount: input available
+}
+IMP_STD(U, TranslateMessage, 1) { SET(0); }
+IMP_STD(U, DispatchMessageA, 1)
+{
+	uint32_t p = ARG(0);
+	uint32_t h = guest::load<uint32_t>(p), msg = guest::load<uint32_t>(p + 4), w = guest::load<uint32_t>(p + 8), l = guest::load<uint32_t>(p + 12);
+	if (msg == 0x0113 && l) { SET(callGuestRet(c, l, {h, msg, w, now()}, 16)); return; }   // WM_TIMER with a TIMERPROC
+	SET(send(h, msg, w, l));
+}
+IMP_STD(U, IsDialogMessageA, 2) { SET(0); }
+IMP_STD(U, GetMessagePos, 0) { SET(lastMsgPos); }
+IMP_STD(U, GetMessageTime, 0) { SET(lastMsgTime); }
+IMP_STD(U, RegisterWindowMessageA, 1)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	std::string n = lower(gstr(ARG(0)));
+	auto it = registeredMsgs.find(n);
+	if (it == registeredMsgs.end()) it = registeredMsgs.emplace(n, nextRegMsg++).first;
+	SET(it->second);
+}
+IMP_STD(U, SetTimer, 4)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	uint32_t id = ARG(0) ? ARG(1) : 0x7000 + (uint32_t)timers.size();
+	timers.erase(std::remove_if(timers.begin(), timers.end(), [&](const Timer& t) { return t.hwnd == ARG(0) && t.id == id; }), timers.end());
+	timers.push_back({ARG(0), id, ARG(2), ARG(3), now() + ARG(2), thisThread().tid});
+	SET(id);
+}
+IMP_STD(U, KillTimer, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	size_t n = timers.size();
+	timers.erase(std::remove_if(timers.begin(), timers.end(), [&](const Timer& t) { return t.hwnd == ARG(0) && t.id == ARG(1); }), timers.end());
+	SET(timers.size() != n);
+}
+// DefWindowProcA: what the game and MFC rely on
+IMP_STD(U, DefWindowProcA, 4)
+{
+	uint32_t h = ARG(0), msg = ARG(1), w = ARG(2), l = ARG(3);
+	switch (msg)
+	{
+	case 0x0081: SET(1); return;                         // WM_NCCREATE
+	case 0x0010: destroy(h); SET(0); return;             // WM_CLOSE
+	case 0x000c:                                          // WM_SETTEXT
+	{ std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(h)) x->text = l ? gstr(l) : ""; SET(1); return; }
+	case 0x000d:                                          // WM_GETTEXT
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* x = wnd(h);
+		if (!x || !w) { SET(0); return; }
+		SET(putStr(l, x->text.substr(0, w - 1)));
+		return;
+	}
+	case 0x000e: { std::lock_guard<std::recursive_mutex> g(mu); Wnd* x = wnd(h); SET(x ? x->text.size() : 0); return; }   // WM_GETTEXTLENGTH
+	case 0x0020: SET(0); return;                          // WM_SETCURSOR
+	case 0x0084: SET(1); return;                          // WM_NCHITTEST: HTCLIENT
+	case 0x0021: SET(1); return;                          // WM_MOUSEACTIVATE: MA_ACTIVATE
+	case 0x0112: SET(0); return;                          // WM_SYSCOMMAND
+	case 0x007f: SET(0); return;                          // WM_GETICON
+	}
+	SET(0);
+}
+IMP_STD(U, DefFrameProcA, 5) { SET(0); }
+IMP_STD(U, DefMDIChildProcA, 4) { SET(0); }
+IMP_STD(U, TranslateMDISysAccel, 2) { SET(0); }
+IMP_STD(U, LoadAcceleratorsA, 2) { SET(0x000a0001); }
+IMP_STD(U, CopyAcceleratorTableA, 3) { SET(0); }
+IMP_STD(U, TranslateAcceleratorA, 3) { SET(0); }
+IMP_STD(U, ReuseDDElParam, 5) { SET(ARG(4)); }
+IMP_STD(U, UnpackDDElParam, 4) { SET(0); }
+IMP_STD(U, WinHelpA, 4) { SET(1); }
+
+// ---- dialogs: not shown (the game uses none on its normal path); logged so a surprise shows up
+IMP_STD(U, CreateDialogIndirectParamA, 5) { log("CreateDialogIndirectParamA: dialogs are not supported"); SET(0); }
+IMP_STD(U, EndDialog, 2) { SET(1); }
+IMP_STD(U, GetDialogBaseUnits, 0) { SET(8 | 16 << 16); }
+IMP_STD(U, MapDialogRect, 2) { SET(1); }
+IMP_STD(U, GetNextDlgTabItem, 3) { SET(0); }
+IMP_STD(U, GetNextDlgGroupItem, 3) { SET(0); }
+IMP_STD(U, CheckDlgButton, 3) { SET(1); }
+IMP_STD(U, CheckRadioButton, 4) { SET(1); }
+IMP_STD(U, IsDlgButtonChecked, 2) { SET(0); }
+IMP_STD(U, GetDlgItemInt, 4) { if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); SET(0); }
+IMP_STD(U, SetDlgItemInt, 4) { SET(1); }
+IMP_STD(U, GetDlgItemTextA, 4) { if (ARG(3)) guest::store<uint8_t>(ARG(2), 0); SET(0); }
+IMP_STD(U, SetDlgItemTextA, 3) { SET(1); }
+IMP_STD(U, MessageBoxA, 4)
+{
+	log("MessageBox [%s]: %s", ARG(2) ? gstr(ARG(2)).c_str() : "", ARG(1) ? gstr(ARG(1)).c_str() : "");
+	uint32_t type = ARG(3) & 0xf;
+	SET(type == 4 || type == 3 ? 6 : 1);   // MB_YESNO(CANCEL): IDYES, else IDOK
+}
+IMP_STD(U, MessageBeep, 1) { SET(1); }
+
+// ---- menus: none (the game is full screen); handles are fake, queries say "empty"
+IMP_STD(U, CreateMenu, 0) { SET(0x000b0001); }
+IMP_STD(U, CreatePopupMenu, 0) { SET(0x000b0002); }
+IMP_STD(U, LoadMenuA, 2) { SET(0); }
+IMP_STD(U, DestroyMenu, 1) { SET(1); }
+IMP_STD(U, GetMenu, 1) { SET(0); }
+IMP_STD(U, SetMenu, 2) { SET(1); }
+IMP_STD(U, GetSystemMenu, 2) { SET(0); }
+IMP_STD(U, GetSubMenu, 2) { SET(0); }
+IMP_STD(U, GetMenuItemCount, 1) { SET(0xffffffffu); }
+IMP_STD(U, GetMenuItemID, 2) { SET(0xffffffffu); }
+IMP_STD(U, GetMenuState, 3) { SET(0xffffffffu); }
+IMP_STD(U, GetMenuStringA, 5) { SET(0); }
+IMP_STD(U, GetMenuItemInfoA, 4) { SET(0); }
+IMP_STD(U, AppendMenuA, 4) { SET(1); }
+IMP_STD(U, InsertMenuA, 5) { SET(1); }
+IMP_STD(U, InsertMenuItemA, 4) { SET(1); }
+IMP_STD(U, ModifyMenuA, 5) { SET(1); }
+IMP_STD(U, DeleteMenu, 3) { SET(1); }
+IMP_STD(U, RemoveMenu, 3) { SET(1); }
+IMP_STD(U, EnableMenuItem, 3) { SET(0); }
+IMP_STD(U, CheckMenuItem, 3) { SET(0); }
+IMP_STD(U, SetMenuItemBitmaps, 5) { SET(1); }
+IMP_STD(U, GetMenuCheckMarkDimensions, 0) { SET(13 | 13 << 16); }
+IMP_STD(U, DrawMenuBar, 1) { SET(1); }
+IMP_STD(U, TrackPopupMenu, 7) { SET(0); }
+IMP_STD(U, TrackPopupMenuEx, 6) { SET(0); }
+
+// ---- scroll bars: none
+IMP_STD(U, GetScrollInfo, 3) { SET(0); }
+IMP_STD(U, SetScrollInfo, 4) { SET(0); }
+IMP_STD(U, GetScrollPos, 2) { SET(0); }
+IMP_STD(U, SetScrollPos, 4) { SET(0); }
+IMP_STD(U, GetScrollRange, 4) { if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); if (ARG(3)) guest::store<uint32_t>(ARG(3), 0); SET(1); }
+IMP_STD(U, SetScrollRange, 5) { SET(1); }
+IMP_STD(U, ShowScrollBar, 3) { SET(1); }
+IMP_STD(U, ScrollWindow, 5) { SET(1); }
+IMP_STD(U, ScrollWindowEx, 8) { SET(1); }
+
+// ---- system
+// GetSystemMetrics: SM_CXSCREEN 0, CYSCREEN 1, CXVSCROLL 2, CYHSCROLL 3, CYCAPTION 4, CXBORDER 5, CYBORDER 6, CXICON 11,
+// CYICON 12, CXCURSOR 13, CYCURSOR 14, CYMENU 15, CXFULLSCREEN 16, CYFULLSCREEN 17, MOUSEPRESENT 19, CMOUSEBUTTONS 43
+IMP_STD(U, GetSystemMetrics, 1)
+{
+	switch (ARG(0))
+	{
+	case 0: case 16: case 78: SET(user32::screenW); return;
+	case 1: case 17: case 79: SET(user32::screenH); return;
+	case 2: case 3: SET(16); return;
+	case 4: SET(18); return;
+	case 5: case 6: SET(1); return;
+	case 7: case 8: SET(3); return;
+	case 11: case 12: SET(32); return;
+	case 13: case 14: SET(32); return;
+	case 15: SET(19); return;
+	case 19: SET(1); return;
+	case 43: SET(3); return;
+	case 49: case 50: SET(16); return;   // small icons
+	case 80: SET(1); return;             // SM_CMONITORS
+	}
+	SET(0);
+}
+// SystemParametersInfoA: SPI_GETWORKAREA 0x30 (rect), SPI_GETSCREENSAVEACTIVE 0x10, others: zero the output
+IMP_STD(U, SystemParametersInfoA, 4)
+{
+	uint32_t a = ARG(0), p = ARG(2);
+	if (a == 0x30 && p) { storeRect(p, 0, 0, user32::screenW, user32::screenH); SET(1); return; }
+	if (p && a < 0x2000 && (a & 1) == 0 && a != 0x2f) guest::store<uint32_t>(p, 0);   // GET* codes are even
+	SET(1);
+}
+IMP_STD(U, GetSysColor, 1) { SET(0x00c0c0c0); }
+IMP_STD(U, GetSysColorBrush, 1) { SET(0x000c0000 + ARG(0)); }
+IMP_STD(U, LoadCursorA, 2) { SET(0x000d0000 + (ARG(1) & 0xffff)); }
+IMP_STD(U, LoadIconA, 2) { SET(0x000e0000 + (ARG(1) & 0xffff)); }
+IMP_STD(U, LoadBitmapA, 2) { SET(0x000f0000 + (ARG(1) & 0xffff)); }
+IMP_STD(U, DestroyCursor, 1) { SET(1); }
+IMP_STD(U, DestroyIcon, 1) { SET(1); }
+IMP_STD(U, DrawIcon, 4) { SET(1); }
+IMP_STD(U, SetCursor, 1) { static uint32_t cur = 0; uint32_t old = cur; cur = ARG(0); SET(old); }
+IMP_STD(U, ShowCursor, 1) { static int n = 0; n += ARG(0) ? 1 : -1; SET((uint32_t)n); }
+IMP_STD(U, GetCursorPos, 1) { guest::store<int32_t>(ARG(0), cursorX); guest::store<int32_t>(ARG(0) + 4, cursorY); SET(1); }
+IMP_STD(U, SetCursorPos, 2) { cursorX = (int)ARG(0); cursorY = (int)ARG(1); SET(1); }
+IMP_STD(U, ClipCursor, 1) { SET(1); }
+IMP_STD(U, RegisterClipboardFormatA, 1) { static uint32_t n = 0xc100; SET(n++); }
+IMP_STD(U, CountClipboardFormats, 0) { SET(0); }
+IMP_STD(U, IsClipboardFormatAvailable, 1) { SET(0); }
+
+// ---- keyboard (input arrives through user32::post from the platform layer; key state kept here)
+namespace user32
+{
+uint8_t keyState[256];
+void setKey(int vk, bool down) { if (vk > 0 && vk < 256) keyState[vk] = down ? 0x80 : 0; }
+}
+IMP_STD(U, GetKeyState, 1) { SET((uint32_t)(int32_t)(int8_t)user32::keyState[ARG(0) & 0xff] & 0xffff8000u); }
+IMP_STD(U, GetAsyncKeyState, 1) { SET(user32::keyState[ARG(0) & 0xff] ? 0x8000u : 0); }
+IMP_STD(U, GetKeyboardState, 1) { memcpy(guest::host(ARG(0)), user32::keyState, 256); SET(1); }
+IMP_STD(U, MapVirtualKeyA, 2) { SET(ARG(0)); }
+IMP_STD(U, ToAscii, 5)
+{
+	uint32_t vk = ARG(0);
+	char ch = 0;
+	if (vk >= 'A' && vk <= 'Z') ch = (char)(user32::keyState[0x10] ? vk : vk + 32);
+	else if ((vk >= '0' && vk <= '9') || vk == ' ') ch = (char)vk;
+	if (!ch) { SET(0); return; }
+	guest::store<uint16_t>(ARG(3), (uint8_t)ch);
+	SET(1);
+}
+IMP_STD(U, GetKeyNameTextA, 3)
+{
+	uint32_t sc = (ARG(0) >> 16) & 0xff;
+	std::string n = "Key " + std::to_string(sc);
+	if (!ARG(2)) { SET(0); return; }
+	SET(putStr(ARG(1), n.substr(0, ARG(2) - 1)));
+}
+
+// ---- strings (cp1251)
+static unsigned char lower1251(unsigned char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 0xc0 && ch <= 0xdf) ? ch + 32 : ch == 0xa8 ? 0xb8 : ch; }
+static unsigned char upper1251(unsigned char ch) { return (ch >= 'a' && ch <= 'z') || ch >= 0xe0 ? ch - 32 : ch == 0xb8 ? 0xa8 : ch; }
+IMP_STD(U, CharLowerA, 1)
+{
+	if (ARG(0) < 0x10000) { SET(lower1251((unsigned char)ARG(0))); return; }
+	for (uint32_t p = ARG(0); guest::load<uint8_t>(p); p++) guest::store<uint8_t>(p, lower1251(guest::load<uint8_t>(p)));
+	SET(ARG(0));
+}
+IMP_STD(U, CharUpperA, 1)
+{
+	if (ARG(0) < 0x10000) { SET(upper1251((unsigned char)ARG(0))); return; }
+	for (uint32_t p = ARG(0); guest::load<uint8_t>(p); p++) guest::store<uint8_t>(p, upper1251(guest::load<uint8_t>(p)));
+	SET(ARG(0));
+}
+IMP_STD(U, CharLowerW, 1)
+{
+	auto lw = [](char16_t ch) -> char16_t { return (ch >= 'A' && ch <= 'Z') || (ch >= 0x410 && ch <= 0x42f) ? ch + 32 : ch; };
+	if (ARG(0) < 0x10000) { SET(lw((char16_t)ARG(0))); return; }
+	for (uint32_t p = ARG(0); guest::load<uint16_t>(p); p += 2) guest::store<uint16_t>(p, lw(guest::load<uint16_t>(p)));
+	SET(ARG(0));
+}
+IMP_STD(U, CharUpperW, 1)
+{
+	auto up = [](char16_t ch) -> char16_t { return (ch >= 'a' && ch <= 'z') || (ch >= 0x430 && ch <= 0x44f) ? ch - 32 : ch; };
+	if (ARG(0) < 0x10000) { SET(up((char16_t)ARG(0))); return; }
+	for (uint32_t p = ARG(0); guest::load<uint16_t>(p); p += 2) guest::store<uint16_t>(p, up(guest::load<uint16_t>(p)));
+	SET(ARG(0));
+}
+IMP_STD(U, CharNextA, 1) { SET(guest::load<uint8_t>(ARG(0)) ? ARG(0) + 1 : ARG(0)); }
+IMP_STD(U, CharToOemA, 2) { putStr(ARG(1), gstr(ARG(0))); SET(1); }
+IMP_STD(U, OemToCharA, 2) { putStr(ARG(1), gstr(ARG(0))); SET(1); }
+// wsprintfA(buf, fmt, ...): cdecl
+IMP_C(U, wsprintfA)
+{
+	ArgReader ap{c->r[ESP] + 12};
+	std::string s = formatA(gstr(ARG(1)), ap);
+	if (s.size() > 1023) s.resize(1023);
+	SET(putStr(ARG(0), s));
+}
+// LoadStringA(inst, id, buf, size): string tables are RT_STRING (6) blocks of 16 counted UTF-16 strings
+IMP_STD(U, LoadStringA, 4)
+{
+	uint32_t id = ARG(1), size = 0;
+	uint32_t d = resourceData(ARG(0), 6, id / 16 + 1, &size);
+	if (!d || !ARG(3)) { if (ARG(3)) guest::store<uint8_t>(ARG(2), 0); SET(0); return; }
+	uint32_t p = d;
+	for (uint32_t i = 0; i < id % 16; i++) p += 2 + 2 * guest::load<uint16_t>(p);
+	uint16_t n = guest::load<uint16_t>(p);
+	std::string s;
+	for (uint16_t k = 0; k < n; k++)
+	{
+		char16_t ch = guest::load<uint16_t>(p + 2 + 2 * k);
+		s += ch < 0x80 ? (char)ch : ch >= 0x410 && ch <= 0x44f ? (char)(0xc0 + ch - 0x410) : ch == 0x401 ? (char)0xa8 : ch == 0x451 ? (char)0xb8 : '?';
+	}
+	if (s.size() > ARG(3) - 1) s.resize(ARG(3) - 1);
+	SET(putStr(ARG(2), s));
+}
+
+// ---- rectangles
+static int32_t R(uint32_t p, int i) { return guest::load<int32_t>(p + 4 * i); }
+IMP_STD(U, SetRect, 5) { storeRect(ARG(0), (int)ARG(1), (int)ARG(2), (int)ARG(3), (int)ARG(4)); SET(1); }
+IMP_STD(U, SetRectEmpty, 1) { storeRect(ARG(0), 0, 0, 0, 0); SET(1); }
+IMP_STD(U, CopyRect, 2) { storeRect(ARG(0), R(ARG(1), 0), R(ARG(1), 1), R(ARG(1), 2), R(ARG(1), 3)); SET(1); }
+IMP_STD(U, IsRectEmpty, 1) { SET(R(ARG(0), 2) <= R(ARG(0), 0) || R(ARG(0), 3) <= R(ARG(0), 1)); }
+IMP_STD(U, EqualRect, 2) { SET(memcmp(guest::host(ARG(0)), guest::host(ARG(1)), 16) == 0); }
+IMP_STD(U, PtInRect, 3) { int x = (int)ARG(1), y = (int)ARG(2); SET(x >= R(ARG(0), 0) && x < R(ARG(0), 2) && y >= R(ARG(0), 1) && y < R(ARG(0), 3)); }
+IMP_STD(U, OffsetRect, 3) { uint32_t p = ARG(0); int dx = (int)ARG(1), dy = (int)ARG(2); storeRect(p, R(p, 0) + dx, R(p, 1) + dy, R(p, 2) + dx, R(p, 3) + dy); SET(1); }
+IMP_STD(U, InflateRect, 3) { uint32_t p = ARG(0); int dx = (int)ARG(1), dy = (int)ARG(2); storeRect(p, R(p, 0) - dx, R(p, 1) - dy, R(p, 2) + dx, R(p, 3) + dy); SET(1); }
+IMP_STD(U, IntersectRect, 3)
+{
+	int l = std::max(R(ARG(1), 0), R(ARG(2), 0)), t = std::max(R(ARG(1), 1), R(ARG(2), 1)), r = std::min(R(ARG(1), 2), R(ARG(2), 2)), b = std::min(R(ARG(1), 3), R(ARG(2), 3));
+	if (r <= l || b <= t) { storeRect(ARG(0), 0, 0, 0, 0); SET(0); return; }
+	storeRect(ARG(0), l, t, r, b);
+	SET(1);
+}
+IMP_STD(U, UnionRect, 3)
+{
+	storeRect(ARG(0), std::min(R(ARG(1), 0), R(ARG(2), 0)), std::min(R(ARG(1), 1), R(ARG(2), 1)), std::max(R(ARG(1), 2), R(ARG(2), 2)), std::max(R(ARG(1), 3), R(ARG(2), 3)));
+	SET(1);
+}
+
+// ---- painting through USER32 (nothing visible: GDI is a stand-in)
+IMP_STD(U, GetDC, 1) { SET(0x00dc0001); }
+IMP_STD(U, GetDCEx, 3) { SET(0x00dc0001); }
+IMP_STD(U, GetWindowDC, 1) { SET(0x00dc0001); }
+IMP_STD(U, ReleaseDC, 2) { SET(1); }
+IMP_STD(U, BeginPaint, 2) { memset(guest::host(ARG(1)), 0, 64); guest::store<uint32_t>(ARG(1), 0x00dc0001); SET(0x00dc0001); }
+IMP_STD(U, EndPaint, 2) { SET(1); }
+IMP_STD(U, FillRect, 3) { SET(1); }
+IMP_STD(U, DrawTextA, 5) { SET(16); }
+IMP_STD(U, DrawTextExA, 6) { SET(16); }
+IMP_STD(U, DrawEdge, 4) { SET(1); }
+IMP_STD(U, DrawFocusRect, 2) { SET(1); }
+IMP_STD(U, GrayStringA, 9) { SET(1); }
+IMP_STD(U, TabbedTextOutA, 8) { SET(0); }
+IMP_STD(U, GetTabbedTextExtentA, 5) { SET(8 * ARG(2) | 16 << 16); }

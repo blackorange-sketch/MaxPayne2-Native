@@ -114,6 +114,10 @@ void regAccess(const cs_insn* insn, Ins& in)
 	case X86_INS_CMPXCHG8B: in.ruL |= lanesOf(0x0f); in.rkL |= lanesOf(0x05); break;   // edx:eax against [m], ecx:ebx stored
 	case X86_INS_XLATB: in.ruL |= lanesOf(0x08) | 1u; in.rkL |= 1u; break;              // al = [ebx + al]
 	case X86_INS_CMPXCHG: case X86_INS_BSF: case X86_INS_BSR: in.ruL |= in.rkL; break;   // conditional writes
+	// pusha/popa: all eight registers (popa leaves esp to the add; the 16-bit forms keep the upper halves)
+	case X86_INS_PUSHAL: case X86_INS_PUSHAW: in.ruL |= lanesOf(0xff); in.rkL |= 7u << 16; break;
+	case X86_INS_POPAL: in.rkL |= lanesOf(0xff); break;
+	case X86_INS_POPAW: in.ruL |= lanesOf(0xff); in.rkL |= lanesOf(0xff); break;
 	default:
 		if (x.op_count && x.operands[0].type == X86_OP_REG && insn->mnemonic[0] == 'c' && !strncmp(insn->mnemonic, "cmov", 4)) in.ruL |= in.rkL;
 	}
@@ -961,6 +965,15 @@ struct Gen
 		case X86_INS_PUSHFD:
 			e.line("esp -= 4; S32(esp, (uint32_t)(cf | pf << 2 | af << 4 | zf << 6 | sf << 7 | df << 10 | of << 11) | 0x202u | g_eflags_hi);");
 			break;
+		// pushaw/popaw: the 16-bit forms (pushad/popad are with push/pop above); popa skips the saved sp
+		case X86_INS_PUSHAW:
+			e.line("{ uint32_t t_ = esp; esp -= 16; S16(esp + 14, eax); S16(esp + 12, ecx); S16(esp + 10, edx); S16(esp + 8, ebx); S16(esp + 6, t_); S16(esp + 4, ebp); S16(esp + 2, esi); S16(esp, edi); }");
+			break;
+		case X86_INS_POPAW:
+			e.line("edi = (edi & 0xffff0000u) | G16(esp); esi = (esi & 0xffff0000u) | G16(esp + 2); ebp = (ebp & 0xffff0000u) | G16(esp + 4); "
+				"ebx = (ebx & 0xffff0000u) | G16(esp + 8); edx = (edx & 0xffff0000u) | G16(esp + 10); ecx = (ecx & 0xffff0000u) | G16(esp + 12); "
+				"eax = (eax & 0xffff0000u) | G16(esp + 14); esp += 16;");
+			break;
 		case X86_INS_POPFD:
 			e.line("{ uint32_t fl = G32(esp); esp += 4; df = (fl >> 10) & 1; g_eflags_hi = fl & 0x240000u;");
 			e.flag(CF, "fl & 1"); e.flag(PF, "(fl >> 2) & 1"); e.flag(AF, "(fl >> 4) & 1");
@@ -1464,10 +1477,14 @@ static void decodeFn(Reader& r, uint32_t entry, const Options& opt, std::map<uin
 				else if (o.type == X86_OP_MEM && o.mem.index != X86_REG_INVALID && o.mem.disp)
 				{
 					uint32_t tb = (uint32_t)o.mem.disp;
-					for (uint32_t k = 0; k < 2048; k++)
+					// a table can start with slots for indexes that never occur (the index is biased, e.g. MSVC's memcpy
+					// tables at [eax*4 + table] with eax >= 1): skip a few leading non-code slots
+					for (uint32_t k = 0, valid = 0; k < 2048; k++)
 					{
 						uint32_t v;
-						if (!r.read(tb + k * 4, (uint8_t*)&v, 4) || !r.isCode(v)) break;
+						if (!r.read(tb + k * 4, (uint8_t*)&v, 4)) break;
+						if (!r.isCode(v)) { if (valid || k >= 3) break; continue; }
+						valid++;
 						if (isEntryOther(v)) continue;   // a case that is another function's entry: reached via the default tail call
 						in.succ.push_back(v);
 						work.push_back(v);

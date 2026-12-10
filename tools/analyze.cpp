@@ -107,6 +107,7 @@ int main(int argc, char** argv)
 	cs_insn* insn = cs_malloc(h);
 
 	std::set<uint32_t> funcs, seenInsn;
+	std::map<uint32_t, uint8_t> insnSize;   // decoded instruction starts -> length (coverage test below)
 	std::vector<uint32_t> work;
 	auto addFunc = [&](uint32_t va) {
 		if (isCode(va) && funcs.insert(va).second) work.push_back(va);
@@ -162,6 +163,7 @@ int main(int argc, char** argv)
 				uint64_t a = pc;
 				if (!cs_disasm_iter(h, &p, &sz, &a, insn)) { st["undecodable"]++; break; }
 				st["instructions"]++;
+				insnSize[pc] = (uint8_t)insn->size;
 				cs_x86& x = insn->detail->x86;
 				auto id = insn->id;
 				bool term = false;
@@ -227,10 +229,12 @@ int main(int argc, char** argv)
 						{
 							st["jump_table"]++;
 							uint32_t tb = (uint32_t)o.mem.disp;
-							for (uint32_t k = 0; k < 4096; k++)
+							for (uint32_t k = 0, valid = 0; k < 4096; k++)
 							{
 								uint32_t v;
-								if (!readVA(tb + k * 4, (uint8_t*)&v, 4) || !isCode(v)) break;
+								if (!readVA(tb + k * 4, (uint8_t*)&v, 4)) break;
+								if (!isCode(v)) { if (valid || k >= 3) break; continue; }   // leading unused slots (biased index)
+								valid++;
 								tableTargets.insert(v);
 								local.push_back(v);
 							}
@@ -258,6 +262,22 @@ int main(int argc, char** argv)
 		for (uint32_t v : immCand)
 			if (!funcs.count(v) && !seenInsn.count(v) && (at(v - 2, 0xeb) || at(v - 5, 0xe9) || at(v - 1, 0xc3) || at(v - 3, 0xc2)))
 			{ addFunc(v); st["imm_code_seed2"]++; again = true; }
+		if (again) drain();
+	}
+	// Immediates that point into code right after bytes no decoded instruction covers (data inside the code section,
+	// e.g. MFC's `push offset fn` where fn follows an inline table) are function pointers too.
+	auto covered = [&](uint32_t va) {
+		auto it = insnSize.upper_bound(va);
+		if (it == insnSize.begin()) return false;
+		--it;
+		return va < it->first + it->second;
+	};
+	for (bool again = true; again;)
+	{
+		again = false;
+		for (uint32_t v : immCand)
+			if (!funcs.count(v) && !seenInsn.count(v) && !covered(v) && !covered(v - 1))
+			{ addFunc(v); st["imm_code_seed3"]++; again = true; }
 		if (again) drain();
 	}
 	// Gap fill: a 16-byte aligned address that no decoded instruction covers and that follows padding, a ret or an

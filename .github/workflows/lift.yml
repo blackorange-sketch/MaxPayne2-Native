@@ -68,6 +68,16 @@ jobs:
           g++ -std=c++17 -O0 -w -c -Iruntime -Ilifted lifted/lifted_table.cpp -o /tmp/lt.o
           echo "generated code compiles"
 
+      # Bring-up: the lifted game against the runtime on the Linux runner (no graphics yet) - how far start-up gets
+      - name: PC run
+        run: |
+          cmake -S runtime -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIFTED_DIR=$PWD/lifted >/dev/null
+          ninja -C build mp2run
+          mkdir -p data
+          MP2_WATCHDOG=120 timeout 150 ./build/mp2run pl game data > pc-run.log 2>&1 || true
+          grep -v '^-- thread' pc-run.log | tail -40
+          grep '^-- thread' pc-run.log | head -1 | tr ' ' '\n' | tail -30 | tr '\n' ' ' > pc-run-ring.txt || true
+
       # The report on the run's page (readable on a phone without downloading the artifact)
       - name: Summary
         if: always()
@@ -75,6 +85,7 @@ jobs:
           {
             echo '### Lifter coverage'; echo '```'; sed -n '1,/^unsupported by mnemonic/p' lift-stats.txt 2>/dev/null || echo 'no report: an earlier step failed'; echo '```'
             echo '### Win32 imports for the runtime'; echo '```'; grep -E '^(host|[A-Z0-9]+\.DLL)' host-imports.txt 2>/dev/null || true; echo '```'
+            echo '### PC run (end of the log)'; echo '```'; grep -v '^-- thread' pc-run.log 2>/dev/null | tail -25 || echo 'no run'; echo; cat pc-run-ring.txt 2>/dev/null; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Only statistics (counts, mnemonics, import names) leave the job, no game code.
@@ -86,4 +97,5 @@ jobs:
             analyze.txt
             lift-stats.txt
             host-imports.txt
+            pc-run.log
           retention-days: 30

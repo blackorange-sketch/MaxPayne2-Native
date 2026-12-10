@@ -184,6 +184,9 @@ for op in ["fcomi st0, st1", "fcomip st0, st1", "fucomi st0, st1", "fucomip st0,
 T("x87 fcom mem", FP("0x27f") + "fst qword [0x2000f1c]\nfcomp qword [0x2000f1c]\nfnstsw ax\nand eax, 0x4500" + stores(1))
 T("x87 fcom sahf", FP("0x27f") + "fcompp\nfnstsw ax\nand eax, 0x4500\nsahf", 0x45, 0)
 T("x87 misc", FP("0x27f") + "fxch\nfincstp\nfdecstp" + stores(2))
+# pusha/popa (Max Payne 2's CPU detection uses the 16-bit forms): the saved block and the restored registers
+T("pushad/popad", "pushad\nmov eax, [esp+12]\nsub eax, esp\nmov [0x2000f00], eax\nmov eax, [esp+28]\nmov [0x2000f04], eax\nmov eax, [esp]\nmov [0x2000f08], eax\nxor eax, eax\nxor ecx, ecx\nxor edi, edi\npopad", 0, 0)
+T("pushaw/popaw", "o16 pusha\nmovzx eax, word [esp+14]\nmov [0x2000f00], eax\nmovzx eax, word [esp]\nmov [0x2000f04], eax\nmov eax, 0x12345678\nmov edi, 0x9abcdef0\no16 popa", 0, 0)
 
 SUFFIX = """
 push eax
