@@ -20,7 +20,7 @@ import java.io.File;
 // When the game quits (ExitProcess) this process ends and the launcher comes back.
 public class GameActivity extends Activity {
     static { System.loadLibrary("mp2native"); }
-    static native boolean nativeStart(String gameRoot, String dataRoot, String logFile, int width, int height);
+    static native boolean nativeStart(String gameRoot, String dataRoot, String logFile, int width, int height, String build);
     static native String nativePollLog();
 
     private TextView log;
@@ -50,7 +50,7 @@ public class GameActivity extends Activity {
         DisplayMetrics dm = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(dm);
         int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
-        nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h);
+        nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(new Runnable() {
             @Override public void run() {
                 String s = nativePollLog();

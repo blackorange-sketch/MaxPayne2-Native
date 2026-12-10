@@ -54,7 +54,7 @@ int launch()
 	sigaction(SIGSEGV, &sa, nullptr);
 	sigaction(SIGBUS, &sa, nullptr);
 
-	log("Max Payne 2 Native: game %s, data %s", config.gameRoot.c_str(), config.dataRoot.c_str());
+	log("Max Payne 2 Native (build %s): game %s, data %s, command line %s", buildId.substr(0, 7).c_str(), config.gameRoot.c_str(), config.dataRoot.c_str(), commandLine().c_str());
 	if (!guest::init()) fatal("cannot reserve the 4 GiB guest window");
 	heapInit();
 	imports::dataAlloc = [](uint32_t n) { return gmalloc(n); };

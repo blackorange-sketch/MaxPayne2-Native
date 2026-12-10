@@ -25,7 +25,8 @@ struct Config
 	std::string logFile;
 	bool lenient = false;                         // unimplemented imports return 0 and are logged (bring-up), else fatal
 };
-std::string commandLine();               // the game's command line (language config)
+std::string commandLine();    // the game's command line
+extern std::string buildId;   // the app's build (git commit), for the log
 extern Config config;
 
 extern void (*logHook)(const char*);   // optional extra sink (on-screen console, logcat)

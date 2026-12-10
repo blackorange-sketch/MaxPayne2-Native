@@ -516,6 +516,7 @@ namespace rt
 // The game sees its folder as C:\Max Payne 2 (its working directory, as the PC shortcut starts it).
 // -skipstartup: no start-up dialog (display adapter / resolution / detail, an MFC dialog this runtime cannot show);
 // the settings come from the registry, the launcher writes them there
+std::string buildId = "local";
 std::string commandLine() { return "\"C:\\Max Payne 2\\MaxPayne2.exe\" -skipstartup"; }
 bool verbose() { static bool v = getenv("MP2_VERBOSE") || access("/sdcard/mp2_verbose", F_OK) == 0; return v; }
 }

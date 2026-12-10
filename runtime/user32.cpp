@@ -714,7 +714,46 @@ IMP_STD(U, UnpackDDElParam, 4) { SET(0); }
 IMP_STD(U, WinHelpA, 4) { SET(1); }
 
 // ---- dialogs: not shown (the game uses none on its normal path); logged so a surprise shows up
-IMP_STD(U, CreateDialogIndirectParamA, 5) { log("CreateDialogIndirectParamA: dialogs are not supported"); SET(0); }
+// A dialog template's caption and control texts, for the log (DLGTEMPLATE or DLGTEMPLATEEX, UTF-16 strings)
+static std::string dialogTexts(uint32_t t)
+{
+	auto wstr = [&](uint32_t& p) {
+		std::string s;
+		uint16_t first = guest::load<uint16_t>(p);
+		if (first == 0xffff) { p += 4; return std::string("#") + std::to_string(guest::load<uint16_t>(p - 2)); }
+		for (int n = 0; n < 200; n++) { uint16_t ch = guest::load<uint16_t>(p); p += 2; if (!ch) break; s += ch < 0x80 ? (char)ch : '?'; }
+		return s;
+	};
+	bool ex = guest::load<uint16_t>(t) == 1 && guest::load<uint16_t>(t + 2) == 0xffff;
+	uint32_t style = guest::load<uint32_t>(ex ? t + 12 : t);
+	uint16_t n = guest::load<uint16_t>(ex ? t + 16 : t + 8);
+	uint32_t p = ex ? t + 26 : t + 18;
+	wstr(p); wstr(p);   // menu, class
+	std::string out = "caption '" + wstr(p) + "'";
+	if (style & 0x40) { p += 2; if (ex) p += 4; wstr(p); }   // DS_SETFONT: point size (+ weight, italic, charset), face name
+	for (uint16_t i = 0; i < n && i < 24; i++)
+	{
+		p = (p + 3) & ~3u;
+		p += ex ? 24 : 18;   // item header up to the class
+		std::string cls = wstr(p), text = wstr(p);
+		uint16_t extra = guest::load<uint16_t>(p);
+		p += 2 + extra;
+		if (!text.empty()) out += ", [" + cls + "] '" + text + "'";
+	}
+	return out;
+}
+IMP_STD(U, CreateDialogIndirectParamA, 5)
+{
+	// not shown: log what it is and who asked (return addresses on the ebp chain)
+	std::string chain;
+	uint32_t bp = c->r[EBP];
+	char b[16];
+	snprintf(b, sizeof b, "%08x", guest::load<uint32_t>(c->r[ESP]));
+	chain += b;
+	for (int i = 0; i < 8 && bp > 0x10000 && bp < 0xf0000000u; i++) { snprintf(b, sizeof b, " %08x", guest::load<uint32_t>(bp + 4)); chain += b; bp = guest::load<uint32_t>(bp); }
+	log("CreateDialogIndirectParamA (not supported): %s; called from %s", ARG(1) ? dialogTexts(ARG(1)).c_str() : "?", chain.c_str());
+	SET(0);
+}
 IMP_STD(U, EndDialog, 2) { SET(1); }
 IMP_STD(U, GetDialogBaseUnits, 0) { SET(8 | 16 << 16); }
 IMP_STD(U, MapDialogRect, 2) { SET(1); }

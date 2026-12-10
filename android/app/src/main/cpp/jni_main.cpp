@@ -27,7 +27,7 @@ void onLog(const char* s)
 }
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeStart(JNIEnv* env, jclass, jstring game, jstring data, jstring logFile, jint w, jint h)
+extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeStart(JNIEnv* env, jclass, jstring game, jstring data, jstring logFile, jint w, jint h, jstring build)
 {
 	if (started) return JNI_FALSE;
 	started = true;
@@ -38,6 +38,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeStar
 	user32::screenW = w;
 	user32::screenH = h;
 	rt::logHook = onLog;
+	rt::buildId = str(build);
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setstacksize(&at, 256u << 20);   // lifted code needs deep host stacks
