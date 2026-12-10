@@ -300,8 +300,8 @@ static void loadLibrary(CPU* c, const std::string& n)
 		return;
 	}
 	std::string l = loader::lower(loader::baseName(n));
-	// Direct3D 8 and Bink belong to the original render driver, which is replaced: not available
-	static const std::set<std::string> missing = {"d3d8.dll", "d3d8d.dll", "binkw32.dll"};
+	// the debug Direct3D and Bink (videos come later) are not available
+	static const std::set<std::string> missing = {"d3d8d.dll", "binkw32.dll"};
 	if (missing.count(l) || l.find("_driver_mfc") != std::string::npos || l.find("_cpu_mfc") != std::string::npos)
 	{
 		log("LoadLibrary(%s): not available", n.c_str());
@@ -311,7 +311,7 @@ static void loadLibrary(CPU* c, const std::string& n)
 	// language DLLs (MFC71LOC, MFC71RUS...), optional tools - is not there
 	static const std::set<std::string> system = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "ole32.dll",
 		"oleaut32.dll", "shlwapi.dll", "winmm.dll", "comctl32.dll", "comdlg32.dll", "imm32.dll", "version.dll", "dinput.dll", "dinput8.dll",
-		"dsound.dll", "ddraw.dll", "uxtheme.dll", "d3d9.dll", "ntdll.dll", "wsock32.dll", "ws2_32.dll"};
+		"dsound.dll", "ddraw.dll", "uxtheme.dll", "d3d9.dll", "d3d8.dll", "ntdll.dll", "wsock32.dll", "ws2_32.dll"};
 	std::string key = l.find('.') == std::string::npos ? l + ".dll" : l;
 	if (!system.count(key)) { log("LoadLibrary(%s): not available", n.c_str()); setLastError(126); SET(0); return; }
 	uint32_t h = loader::fakeHandle(n);

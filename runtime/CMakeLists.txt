@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_definitions(MP2_TRACE)
 # Generated code (tools/lift_pe --emit-dir) lives outside the repository.
 set(LIFTED_DIR "" CACHE PATH "directory with lifted_*.cpp, lifted_table.cpp, lifted_decl.h")
-set(RT_SRC guest.cpp imports.cpp loader.cpp heap.cpp rt.cpp fmt.cpp kernel32.cpp kernel32_more.cpp advapi32.cpp user32.cpp gdi32.cpp misc.cpp d3d9stub.cpp eh.cpp launch.cpp)
+set(RT_SRC guest.cpp imports.cpp loader.cpp heap.cpp rt.cpp fmt.cpp kernel32.cpp kernel32_more.cpp advapi32.cpp user32.cpp gdi32.cpp misc.cpp d3d9stub.cpp d3d8.cpp d3d8_null.cpp eh.cpp launch.cpp)
 add_library(mp2rt STATIC ${RT_SRC})
 target_include_directories(mp2rt PRIVATE ${LIFTED_DIR})   # layout.inc
 target_link_libraries(mp2rt pthread)

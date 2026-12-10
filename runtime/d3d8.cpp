@@ -1,0 +1,797 @@
+// d3d8.dll for the game's render driver (e2_d3d8_driver_mfc.dll): Direct3D 8 as COM objects in guest memory.
+//
+// Stage 1 (this file): the complete interface surface with real resources (textures, surfaces and buffers live in
+// guest memory, locks hand out pointers into them) and all device state recorded (render and texture stage states,
+// transforms, lights, material, shaders, streams). Draw calls and Present only count for now: the OpenGL ES backend
+// (fixed-function emulation in GLSL, SM1.x shaders) plugs in at draw() / present() below.
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "d3d8.h"
+#include "rt.h"
+#include "user32.h"
+
+using namespace rt;
+
+namespace d3d8
+{
+State st;
+std::recursive_mutex mu;
+static std::map<uint32_t, Obj*> objects;   // guest address -> object
+static uint32_t vtables[KindCount];
+static Obj* theDevice = nullptr;
+static Obj* backBuffer = nullptr;
+static Obj* depthBuffer = nullptr;
+static uint64_t frames = 0, draws = 0, drawsFrame = 0;
+
+static const char* kindName(Kind k)
+{
+	static const char* n[] = {"IDirect3D8", "IDirect3DDevice8", "IDirect3DTexture8", "IDirect3DCubeTexture8", "IDirect3DVolumeTexture8", "IDirect3DSurface8", "IDirect3DVertexBuffer8", "IDirect3DIndexBuffer8"};
+	return n[k];
+}
+
+// ---- formats
+bool isDxt(uint32_t f) { return f == FMT_DXT1 || f == FMT_DXT2 || f == FMT_DXT3 || f == FMT_DXT4 || f == FMT_DXT5; }
+uint32_t bitsPerPixel(uint32_t f)
+{
+	switch (f)
+	{
+	case 20: return 24;                                     // R8G8B8
+	case 21: case 22: case 71: case 75: case 77: case 63: return 32;   // A8R8G8B8 X8R8G8B8 D32 D24S8 D24X8 Q8W8V8U8
+	case 23: case 24: case 25: case 26: case 51: case 60: case 80: case 73: return 16;   // R5G6B5 X1R5G5B5 A1R5G5B5 A4R4G4B4 A8L8 V8U8 D16 D15S1
+	case 28: case 50: case 41: return 8;                     // A8 L8 P8
+	}
+	return 32;
+}
+uint32_t pitchOf(uint32_t f, uint32_t w)
+{
+	if (isDxt(f)) return std::max(1u, (w + 3) / 4) * (f == FMT_DXT1 ? 8 : 16);
+	return (w * bitsPerPixel(f) / 8 + 3) & ~3u;
+}
+uint32_t rowsOf(uint32_t f, uint32_t h) { return isDxt(f) ? std::max(1u, (h + 3) / 4) : h; }
+uint32_t levelSize(uint32_t f, uint32_t w, uint32_t h) { return pitchOf(f, w) * rowsOf(f, h); }
+
+// ---- objects
+static void method(CPU* c);
+Obj* newObj(Kind k)
+{
+	std::lock_guard<std::recursive_mutex> l(mu);
+	Obj* o = new Obj;
+	o->kind = k;
+	o->addr = gmalloc(16);
+	guest::store<uint32_t>(o->addr, vtables[k]);
+	guest::store<uint32_t>(o->addr + 4, 0x38443344);   // 'D3D8': a marker for debugging
+	objects[o->addr] = o;
+	return o;
+}
+Obj* objectAt(uint32_t a)
+{
+	std::lock_guard<std::recursive_mutex> l(mu);
+	auto it = objects.find(a);
+	return it == objects.end() ? nullptr : it->second;
+}
+static void release(Obj* o)
+{
+	if (--o->ref > 0) return;
+	if (o == backBuffer || o == depthBuffer || o == theDevice) { o->ref = 1; return; }   // owned by the device
+	std::lock_guard<std::recursive_mutex> l(mu);
+	for (Obj* s : o->surfaces) if (s) { s->container = nullptr; s->ownsData = false; release(s); }
+	if (o->container) return;   // a texture's surface: freed with the texture
+	if (o->ownsData && o->data) gfree(o->data);
+	backend::destroy(o);
+	objects.erase(o->addr);
+	gfree(o->addr);
+	delete o;
+}
+
+// textures: all levels (and faces) in one guest block
+static void allocLevels(Obj* o)
+{
+	uint32_t off = 0;
+	o->levelOff.clear();
+	for (uint32_t f = 0; f < o->faces; f++)
+		for (uint32_t i = 0; i < o->levels; i++)
+		{
+			o->levelOff.push_back(off);
+			off += levelSize(o->fmt, std::max(1u, o->w >> i), std::max(1u, o->h >> i)) * std::max(1u, o->d >> i);
+		}
+	o->size = off;
+	o->data = gmalloc(off ? off : 16);
+	memset(guest::host(o->data), 0, off);
+}
+static uint32_t levelCount(uint32_t w, uint32_t h, uint32_t req)
+{
+	uint32_t n = 1;
+	while ((w > 1 || h > 1) && (!req || n < req)) { w = std::max(1u, w / 2); h = std::max(1u, h / 2); n++; }
+	return req ? std::min(req, n) : n;
+}
+// a texture level as a surface object (made on first request, kept)
+static Obj* levelSurface(Obj* t, uint32_t face, uint32_t level)
+{
+	uint32_t idx = face * t->levels + level;
+	if (t->surfaces.size() < (size_t)t->faces * t->levels) t->surfaces.resize((size_t)t->faces * t->levels, nullptr);
+	if (!t->surfaces[idx])
+	{
+		Obj* s = newObj(Surface);
+		s->w = std::max(1u, t->w >> level); s->h = std::max(1u, t->h >> level);
+		s->fmt = t->fmt; s->usage = t->usage; s->pool = t->pool;
+		s->data = t->data + t->levelOff[idx];
+		s->size = levelSize(s->fmt, s->w, s->h);
+		s->ownsData = false;
+		s->container = t; s->level = level; s->face = face;
+		t->surfaces[idx] = s;
+	}
+	return t->surfaces[idx];
+}
+static Obj* makeSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool)
+{
+	Obj* s = newObj(Surface);
+	s->w = w; s->h = h; s->fmt = fmt; s->usage = usage; s->pool = pool;
+	s->size = levelSize(fmt, w, h);
+	s->data = gmalloc(s->size ? s->size : 16);
+	memset(guest::host(s->data), 0, s->size);
+	return s;
+}
+static void out(uint32_t pp, Obj* o) { if (pp) guest::store<uint32_t>(pp, o ? o->addr : 0); }
+static void addRef(Obj* o) { if (o) o->ref++; }
+
+// D3DSURFACE_DESC (D3D8): Format, Type, Usage, Pool, Size, MultiSampleType, Width, Height
+static void surfaceDesc(uint32_t p, uint32_t fmt, uint32_t type, uint32_t usage, uint32_t pool, uint32_t w, uint32_t h)
+{
+	uint32_t v[8] = {fmt, type, usage, pool, levelSize(fmt, w, h), 0, w, h};
+	for (int i = 0; i < 8; i++) guest::store<uint32_t>(p + 4 * i, v[i]);
+}
+// LockRect into a level: D3DLOCKED_RECT {Pitch, pBits}
+static void lockRect(Obj* s, uint32_t lockedOut, uint32_t rect, uint32_t flags)
+{
+	uint32_t pitch = pitchOf(s->fmt, s->w), off = 0;
+	if (rect)
+	{
+		uint32_t x = guest::load<uint32_t>(rect), y = guest::load<uint32_t>(rect + 4);
+		off = isDxt(s->fmt) ? (y / 4) * pitch + (x / 4) * (s->fmt == FMT_DXT1 ? 8 : 16) : y * pitch + x * bitsPerPixel(s->fmt) / 8;
+	}
+	guest::store<uint32_t>(lockedOut, pitch);
+	guest::store<uint32_t>(lockedOut + 4, s->data + off);
+	s->locked = true;
+	(void)flags;
+}
+static void dirty(Obj* o) { o->version++; if (o->container) o->container->version++; }
+
+// ---- device creation and state defaults
+State::State()
+{
+	memset(rs, 0, sizeof rs);
+	memset(tss, 0, sizeof tss);
+	// render state defaults (D3D8)
+	rs[RS_ZENABLE] = 1; rs[RS_FILLMODE] = 3; rs[RS_SHADEMODE] = 2; rs[RS_ZWRITEENABLE] = 1; rs[RS_ALPHATESTENABLE] = 0;
+	rs[RS_LASTPIXEL] = 1; rs[RS_SRCBLEND] = 2; rs[RS_DESTBLEND] = 1; rs[RS_CULLMODE] = 3; rs[RS_ZFUNC] = 4;
+	rs[RS_ALPHAREF] = 0; rs[RS_ALPHAFUNC] = 8; rs[RS_DITHERENABLE] = 0; rs[RS_ALPHABLENDENABLE] = 0; rs[RS_FOGENABLE] = 0;
+	rs[RS_SPECULARENABLE] = 0; rs[RS_FOGCOLOR] = 0; rs[RS_FOGTABLEMODE] = 0; rs[RS_STENCILENABLE] = 0;
+	float one = 1.f;
+	memcpy(&rs[RS_FOGEND], &one, 4); memcpy(&rs[RS_FOGDENSITY], &one, 4);
+	rs[RS_STENCILFUNC] = 8; rs[RS_STENCILMASK] = 0xffffffff; rs[RS_STENCILWRITEMASK] = 0xffffffff;
+	rs[RS_TEXTUREFACTOR] = 0xffffffff; rs[RS_LIGHTING] = 1; rs[RS_AMBIENT] = 0; rs[RS_COLORVERTEX] = 1;
+	rs[RS_LOCALVIEWER] = 1; rs[RS_NORMALIZENORMALS] = 0; rs[RS_DIFFUSEMATERIALSOURCE] = 1; rs[RS_SPECULARMATERIALSOURCE] = 2;
+	rs[RS_AMBIENTMATERIALSOURCE] = 0; rs[RS_EMISSIVEMATERIALSOURCE] = 0; rs[RS_CLIPPING] = 1; rs[RS_COLORWRITEENABLE] = 0xf;
+	rs[RS_BLENDOP] = 1;
+	for (int i = 0; i < 8; i++)
+	{
+		uint32_t* t = tss[i];
+		t[TSS_COLOROP] = i == 0 ? 4 : 1;   // MODULATE / DISABLE
+		t[TSS_COLORARG1] = 2; t[TSS_COLORARG2] = 1;   // TEXTURE / CURRENT
+		t[TSS_ALPHAOP] = i == 0 ? 2 : 1;   // SELECTARG1 / DISABLE
+		t[TSS_ALPHAARG1] = 2; t[TSS_ALPHAARG2] = 1;
+		t[TSS_TEXCOORDINDEX] = i;
+		t[TSS_ADDRESSU] = t[TSS_ADDRESSV] = t[TSS_ADDRESSW] = 1;   // WRAP
+		t[TSS_MAGFILTER] = t[TSS_MINFILTER] = 1;   // POINT
+		t[TSS_MIPFILTER] = 0;
+		t[TSS_MAXANISOTROPY] = 1;
+	}
+	for (auto& m : transform) { memset(m, 0, sizeof m); m[0] = m[5] = m[10] = m[15] = 1.f; }
+}
+uint32_t* State::transformOf(uint32_t ts)
+{
+	// D3DTS_VIEW 2, PROJECTION 3, TEXTURE0..7 16..23, WORLD 256 (WORLDMATRIX(n) = 256 + n)
+	int i = ts == 2 ? 0 : ts == 3 ? 1 : (ts >= 16 && ts < 24) ? 2 + (int)(ts - 16) : (ts >= 256 && ts < 256 + 4) ? 10 + (int)(ts - 256) : -1;
+	return i < 0 ? nullptr : (uint32_t*)transform[i];
+}
+
+// D3DCAPS8 (212 bytes): what a DX8-class card with vs 1.1 / ps 1.4 reports
+static void fillCaps(uint32_t p)
+{
+	memset(guest::host(p), 0, 212);
+	auto u = [&](int i, uint32_t v) { guest::store<uint32_t>(p + 4 * i, v); };
+	auto f = [&](int i, float v) { uint32_t b; memcpy(&b, &v, 4); guest::store<uint32_t>(p + 4 * i, b); };
+	u(0, 1);                     // DeviceType HAL
+	u(2, 0x00020000);            // Caps: READ_SCANLINE
+	u(3, 0x60020000);            // Caps2: FULLSCREENGAMMA | CANRENDERWINDOWED | DYNAMICTEXTURES
+	u(4, 0x20);                  // Caps3: ALPHA_FULLSCREEN_FLIP_OR_DISCARD
+	u(5, 0x8000000f);            // PresentationIntervals
+	u(6, 0x3);                   // CursorCaps
+	u(7, 0x001bbef0);            // DevCaps: HWTRANSFORMANDLIGHT, PUREDEVICE, DRAWPRIMTLVERTEX, HWRASTERIZATION, texture memory flags
+	u(8, 0x00000ef2);            // PrimitiveMiscCaps
+	u(9, 0x0007f1b1);            // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ANISOTROPY, WFOG, ZFOG, COLORPERSPECTIVE
+	u(10, 0xff); u(11, 0x1fff); u(12, 0x1fff); u(13, 0xff);   // Z / blend / alpha compare caps
+	u(14, 0x0001c1a8);           // ShadeCaps
+	u(15, 0x0000ece5);           // TextureCaps: PERSPECTIVE, ALPHA, PROJECTED, CUBEMAP, MIPMAP, MIPCUBEMAP, VOLUME...
+	u(16, 0x03030700); u(17, 0x03030700); u(18, 0x03030700);   // filter caps
+	u(19, 0x3f); u(20, 0x3f);    // address caps
+	u(21, 0x1f);                 // LineCaps
+	u(22, 4096); u(23, 4096); u(24, 512); u(25, 8192); u(26, 4096); u(27, 8);
+	f(28, 1e10f); f(29, -1e8f); f(30, -1e8f); f(31, 1e8f); f(32, 1e8f); f(33, 0.f);
+	u(34, 0x1ff);                // StencilCaps
+	u(35, 0x00080008);           // FVFCaps: 8 texture coordinate sets, PSIZE
+	u(36, 0x03feffff);           // TextureOpCaps
+	u(37, 8); u(38, 4);          // MaxTextureBlendStages, MaxSimultaneousTextures
+	u(39, 0x3b);                 // VertexProcessingCaps
+	u(40, 8); u(41, 6); u(42, 4); u(43, 0);
+	f(44, 64.f);
+	u(45, 0xffffff); u(46, 0xffffff); u(47, 16); u(48, 255);
+	u(49, 0xfffe0101);           // vs_1_1
+	u(50, 96);
+	u(51, 0xffff0104);           // ps_1_4
+	f(52, 8.f);
+}
+
+static const uint32_t kModes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 768}, {1280, 800}, {1280, 960}, {1280, 1024}, {1366, 768}, {1440, 900}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200}};
+static uint32_t modeCount() { return sizeof kModes / sizeof kModes[0] * 2; }   // each in X8R8G8B8 and R5G6B5
+static void modeAt(uint32_t i, uint32_t p)
+{
+	uint32_t n = sizeof kModes / sizeof kModes[0];
+	guest::store<uint32_t>(p, kModes[i % n][0]); guest::store<uint32_t>(p + 4, kModes[i % n][1]);
+	guest::store<uint32_t>(p + 8, 60); guest::store<uint32_t>(p + 12, i < n ? FMT_X8R8G8B8 : FMT_R5G6B5);
+}
+static bool textureFormatOk(uint32_t f)
+{
+	switch (f) { case 21: case 22: case 23: case 24: case 25: case 26: case 28: case 50: case 51: return true; }
+	return isDxt(f);
+}
+
+// D3DPRESENT_PARAMETERS (D3D8): BackBufferWidth, Height, Format, Count, MultiSampleType, SwapEffect, hDeviceWindow,
+// Windowed, EnableAutoDepthStencil, AutoDepthStencilFormat, Flags, RefreshRate, PresentationInterval
+static void applyPresent(uint32_t pp)
+{
+	uint32_t w = guest::load<uint32_t>(pp), h = guest::load<uint32_t>(pp + 4), fmt = guest::load<uint32_t>(pp + 8);
+	if (!w || !h) { w = (uint32_t)user32::screenW; h = (uint32_t)user32::screenH; guest::store<uint32_t>(pp, w); guest::store<uint32_t>(pp + 4, h); }
+	if (!fmt) { fmt = FMT_X8R8G8B8; guest::store<uint32_t>(pp + 8, fmt); }
+	if (backBuffer) { backBuffer->ref = 0; Obj* b = backBuffer; backBuffer = nullptr; b->ref = 1; release(b); }
+	backBuffer = makeSurface(w, h, fmt, 1 /*RENDERTARGET*/, 0);
+	backBuffer->isBackBuffer = true;
+	if (depthBuffer) { Obj* d = depthBuffer; depthBuffer = nullptr; release(d); }
+	if (guest::load<uint32_t>(pp + 32)) depthBuffer = makeSurface(w, h, guest::load<uint32_t>(pp + 36), 2 /*DEPTHSTENCIL*/, 0);
+	st.renderTarget = backBuffer;
+	st.depth = depthBuffer;
+	st.viewport[0] = st.viewport[1] = 0; st.viewport[2] = w; st.viewport[3] = h;
+	float z0 = 0.f, z1 = 1.f;
+	memcpy(&st.viewport[4], &z0, 4); memcpy(&st.viewport[5], &z1, 4);
+	st.backW = w; st.backH = h;
+	log("d3d8: back buffer %ux%u format %u, depth %u (windowed %u)", w, h, fmt, guest::load<uint32_t>(pp + 36), guest::load<uint32_t>(pp + 28));
+	backend::resize(w, h);
+}
+
+// ---- method tables: name and argument count (without this) per interface, in vtable order
+struct M { const char* name; int nargs; };
+static const M kD3D[] = {{"QueryInterface", 2}, {"AddRef", 0}, {"Release", 0}, {"RegisterSoftwareDevice", 1}, {"GetAdapterCount", 0},
+	{"GetAdapterIdentifier", 3}, {"GetAdapterModeCount", 1}, {"EnumAdapterModes", 3}, {"GetAdapterDisplayMode", 2}, {"CheckDeviceType", 5},
+	{"CheckDeviceFormat", 6}, {"CheckDeviceMultiSampleType", 5}, {"CheckDepthStencilMatch", 5}, {"GetDeviceCaps", 3}, {"GetAdapterMonitor", 1},
+	{"CreateDevice", 6}};
+static const M kDevice[] = {{"QueryInterface", 2}, {"AddRef", 0}, {"Release", 0}, {"TestCooperativeLevel", 0}, {"GetAvailableTextureMem", 0},
+	{"ResourceManagerDiscardBytes", 1}, {"GetDirect3D", 1}, {"GetDeviceCaps", 1}, {"GetDisplayMode", 1}, {"GetCreationParameters", 1},
+	{"SetCursorProperties", 3}, {"SetCursorPosition", 3}, {"ShowCursor", 1}, {"CreateAdditionalSwapChain", 2}, {"Reset", 1}, {"Present", 4},
+	{"GetBackBuffer", 3}, {"GetRasterStatus", 1}, {"SetGammaRamp", 2}, {"GetGammaRamp", 1}, {"CreateTexture", 7}, {"CreateVolumeTexture", 8},
+	{"CreateCubeTexture", 6}, {"CreateVertexBuffer", 5}, {"CreateIndexBuffer", 5}, {"CreateRenderTarget", 6}, {"CreateDepthStencilSurface", 5},
+	{"CreateImageSurface", 4}, {"CopyRects", 5}, {"UpdateTexture", 2}, {"GetFrontBuffer", 1}, {"SetRenderTarget", 2}, {"GetRenderTarget", 1},
+	{"GetDepthStencilSurface", 1}, {"BeginScene", 0}, {"EndScene", 0}, {"Clear", 6}, {"SetTransform", 2}, {"GetTransform", 2},
+	{"MultiplyTransform", 2}, {"SetViewport", 1}, {"GetViewport", 1}, {"SetMaterial", 1}, {"GetMaterial", 1}, {"SetLight", 2}, {"GetLight", 2},
+	{"LightEnable", 2}, {"GetLightEnable", 2}, {"SetClipPlane", 2}, {"GetClipPlane", 2}, {"SetRenderState", 2}, {"GetRenderState", 2},
+	{"BeginStateBlock", 0}, {"EndStateBlock", 1}, {"ApplyStateBlock", 1}, {"CaptureStateBlock", 1}, {"DeleteStateBlock", 1},
+	{"CreateStateBlock", 2}, {"SetClipStatus", 1}, {"GetClipStatus", 1}, {"GetTexture", 2}, {"SetTexture", 2}, {"GetTextureStageState", 3},
+	{"SetTextureStageState", 3}, {"ValidateDevice", 1}, {"GetInfo", 3}, {"SetPaletteEntries", 2}, {"GetPaletteEntries", 2},
+	{"SetCurrentTexturePalette", 1}, {"GetCurrentTexturePalette", 1}, {"DrawPrimitive", 3}, {"DrawIndexedPrimitive", 5},
+	{"DrawPrimitiveUP", 4}, {"DrawIndexedPrimitiveUP", 8}, {"ProcessVertices", 5}, {"CreateVertexShader", 4}, {"SetVertexShader", 1},
+	{"GetVertexShader", 1}, {"DeleteVertexShader", 1}, {"SetVertexShaderConstant", 3}, {"GetVertexShaderConstant", 3},
+	{"GetVertexShaderDeclaration", 3}, {"GetVertexShaderFunction", 3}, {"SetStreamSource", 3}, {"GetStreamSource", 3}, {"SetIndices", 2},
+	{"GetIndices", 2}, {"CreatePixelShader", 2}, {"SetPixelShader", 1}, {"GetPixelShader", 1}, {"DeletePixelShader", 1},
+	{"SetPixelShaderConstant", 3}, {"GetPixelShaderConstant", 3}, {"GetPixelShaderFunction", 3}, {"DrawRectPatch", 3}, {"DrawTriPatch", 3},
+	{"DeletePatch", 1}};
+// resources: IUnknown, GetDevice, Set/Get/FreePrivateData, Set/GetPriority, PreLoad, GetType
+#define RESOURCE {"QueryInterface", 2}, {"AddRef", 0}, {"Release", 0}, {"GetDevice", 1}, {"SetPrivateData", 4}, {"GetPrivateData", 3}, \
+	{"FreePrivateData", 1}, {"SetPriority", 1}, {"GetPriority", 0}, {"PreLoad", 0}, {"GetType", 0}
+static const M kTexture[] = {RESOURCE, {"SetLOD", 1}, {"GetLOD", 0}, {"GetLevelCount", 0}, {"GetLevelDesc", 2}, {"GetSurfaceLevel", 2},
+	{"LockRect", 4}, {"UnlockRect", 1}, {"AddDirtyRect", 1}};
+static const M kCube[] = {RESOURCE, {"SetLOD", 1}, {"GetLOD", 0}, {"GetLevelCount", 0}, {"GetLevelDesc", 2}, {"GetCubeMapSurface", 3},
+	{"LockRect", 5}, {"UnlockRect", 2}, {"AddDirtyRect", 2}};
+static const M kVolume[] = {RESOURCE, {"SetLOD", 1}, {"GetLOD", 0}, {"GetLevelCount", 0}, {"GetLevelDesc", 2}, {"GetVolumeLevel", 2},
+	{"LockBox", 4}, {"UnlockBox", 1}, {"AddDirtyBox", 1}};
+static const M kSurface[] = {{"QueryInterface", 2}, {"AddRef", 0}, {"Release", 0}, {"GetDevice", 1}, {"SetPrivateData", 4}, {"GetPrivateData", 3},
+	{"FreePrivateData", 1}, {"GetContainer", 2}, {"GetDesc", 1}, {"LockRect", 3}, {"UnlockRect", 0}};
+static const M kBuffer[] = {RESOURCE, {"Lock", 4}, {"Unlock", 0}, {"GetDesc", 1}};
+#undef RESOURCE
+static const M* tableOf(Kind k, int& n)
+{
+	switch (k)
+	{
+	case D3D: n = sizeof kD3D / sizeof kD3D[0]; return kD3D;
+	case Device: n = sizeof kDevice / sizeof kDevice[0]; return kDevice;
+	case Texture: n = sizeof kTexture / sizeof kTexture[0]; return kTexture;
+	case CubeTexture: n = sizeof kCube / sizeof kCube[0]; return kCube;
+	case VolumeTexture: n = sizeof kVolume / sizeof kVolume[0]; return kVolume;
+	case Surface: n = sizeof kSurface / sizeof kSurface[0]; return kSurface;
+	default: n = sizeof kBuffer / sizeof kBuffer[0]; return kBuffer;
+	}
+}
+static void makeVtables()
+{
+	for (int k = 0; k < KindCount; k++)
+	{
+		int n;
+		const M* t = tableOf((Kind)k, n);
+		uint32_t vt = gmalloc(4 * n);
+		for (int i = 0; i < n; i++)
+			guest::store<uint32_t>(vt + 4 * i, imports::addDynamic("d3d8.dll", std::string(kindName((Kind)k)) + "::" + t[i].name, method, 4 * (t[i].nargs + 1), (uint32_t)(k << 8 | i)));
+		vtables[k] = vt;
+	}
+}
+
+// ---- the methods
+static constexpr uint32_t OK = 0, NOTAVAILABLE = 0x8876086au, INVALIDCALL = 0x8876086cu, E_NOINTERFACE_ = 0x80004002u;
+static uint32_t nextShader = 1;
+
+static void unknownCommon(CPU* c, Obj* o, int m)
+{
+	switch (m)
+	{
+	case 0: if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); SET(E_NOINTERFACE_); return;
+	case 1: SET(++o->ref); return;
+	case 2: { int r = o->ref - 1; release(o); SET(r < 0 ? 0 : r); return; }
+	}
+}
+
+static void d3dMethod(CPU* c, Obj* o, int m)
+{
+	switch (m)
+	{
+	case 3: SET(OK); return;                                       // RegisterSoftwareDevice
+	case 4: SET(1); return;                                        // GetAdapterCount
+	case 5:                                                        // GetAdapterIdentifier(adapter, flags, D3DADAPTER_IDENTIFIER8*)
+	{
+		uint32_t p = ARG(3);
+		memset(guest::host(p), 0, 1100);
+		putStr(p, "mp2native.dll"); putStr(p + 512, "Android OpenGL ES (MP2 Native)");
+		guest::store<uint32_t>(p + 1024, 0x00060006); guest::store<uint32_t>(p + 1028, 0x00010000);
+		guest::store<uint32_t>(p + 1032, 0x10de);   // VendorId: NVIDIA-like (drivers pick paths by vendor)
+		guest::store<uint32_t>(p + 1036, 0x0322);
+		SET(OK);
+		return;
+	}
+	case 6: SET(modeCount()); return;                              // GetAdapterModeCount
+	case 7: if (ARG(2) >= modeCount()) { SET(INVALIDCALL); return; } modeAt(ARG(2), ARG(3)); SET(OK); return;   // EnumAdapterModes
+	case 8:                                                        // GetAdapterDisplayMode
+		guest::store<uint32_t>(ARG(2), (uint32_t)user32::screenW); guest::store<uint32_t>(ARG(2) + 4, (uint32_t)user32::screenH);
+		guest::store<uint32_t>(ARG(2) + 8, 60); guest::store<uint32_t>(ARG(2) + 12, FMT_X8R8G8B8);
+		SET(OK);
+		return;
+	case 9: SET(OK); return;                                       // CheckDeviceType
+	case 10:                                                       // CheckDeviceFormat(adapter, type, adapterFmt, usage, rtype, fmt)
+	{
+		uint32_t usage = ARG(4), fmt = ARG(6);
+		bool ok = (usage & 2) ? (fmt == 80 || fmt == 75 || fmt == 77 || fmt == 71) : textureFormatOk(fmt);
+		SET(ok ? OK : NOTAVAILABLE);
+		return;
+	}
+	case 11: SET(ARG(5) == 0 ? OK : NOTAVAILABLE); return;         // CheckDeviceMultiSampleType: none
+	case 12: SET(OK); return;                                      // CheckDepthStencilMatch
+	case 13: fillCaps(ARG(3)); SET(OK); return;                    // GetDeviceCaps
+	case 14: SET(0x00010001); return;                              // GetAdapterMonitor
+	case 15:                                                       // CreateDevice(adapter, type, hwnd, flags, D3DPRESENT_PARAMETERS*, IDirect3DDevice8**)
+	{
+		if (!theDevice) { theDevice = newObj(Device); theDevice->parent = o; }
+		applyPresent(ARG(5));
+		backend::init();
+		log("d3d8: CreateDevice (behaviour flags %x)", ARG(4));
+		out(ARG(6), theDevice);
+		SET(OK);
+		return;
+	}
+	}
+	SET(NOTAVAILABLE);
+}
+
+static void deviceMethod(CPU* c, Obj* dv, int m)
+{
+	switch (m)
+	{
+	case 3: SET(OK); return;                                       // TestCooperativeLevel
+	case 4: SET(256u << 20); return;                               // GetAvailableTextureMem
+	case 5: SET(OK); return;
+	case 6: addRef(dv->parent); out(ARG(1), dv->parent); SET(OK); return;   // GetDirect3D
+	case 7: fillCaps(ARG(1)); SET(OK); return;
+	case 8:
+		guest::store<uint32_t>(ARG(1), st.backW); guest::store<uint32_t>(ARG(1) + 4, st.backH);
+		guest::store<uint32_t>(ARG(1) + 8, 60); guest::store<uint32_t>(ARG(1) + 12, FMT_X8R8G8B8);
+		SET(OK);
+		return;
+	case 9: memset(guest::host(ARG(1)), 0, 16); guest::store<uint32_t>(ARG(1) + 4, 1); SET(OK); return;   // GetCreationParameters
+	case 10: case 11: SET(OK); return;                             // cursor
+	case 12: SET(0); return;
+	case 13: SET(NOTAVAILABLE); return;
+	case 14: applyPresent(ARG(1)); log("d3d8: Reset"); SET(OK); return;
+	case 15: present(); SET(OK); return;                          // Present
+	case 16: addRef(backBuffer); out(ARG(3), backBuffer); SET(OK); return;   // GetBackBuffer
+	case 17: guest::store<uint32_t>(ARG(1), 0); guest::store<uint32_t>(ARG(1) + 4, 0); SET(OK); return;
+	case 18: return;                                               // SetGammaRamp (void)
+	case 19: for (int i = 0; i < 256; i++) for (int k = 0; k < 3; k++) guest::store<uint16_t>(ARG(1) + 512 * k + 2 * i, (uint16_t)(i * 257)); return;
+	case 20:                                                       // CreateTexture(w, h, levels, usage, fmt, pool, pp)
+	{
+		Obj* t = newObj(Texture);
+		t->w = ARG(1); t->h = ARG(2); t->levels = levelCount(t->w, t->h, ARG(3)); t->usage = ARG(4); t->fmt = ARG(5); t->pool = ARG(6);
+		allocLevels(t);
+		out(ARG(7), t);
+		SET(OK);
+		return;
+	}
+	case 21:                                                       // CreateVolumeTexture(w, h, d, levels, usage, fmt, pool, pp)
+	{
+		Obj* t = newObj(VolumeTexture);
+		t->w = ARG(1); t->h = ARG(2); t->d = ARG(3); t->levels = levelCount(t->w, t->h, ARG(4)); t->usage = ARG(5); t->fmt = ARG(6); t->pool = ARG(7);
+		allocLevels(t);
+		out(ARG(8), t);
+		SET(OK);
+		return;
+	}
+	case 22:                                                       // CreateCubeTexture(edge, levels, usage, fmt, pool, pp)
+	{
+		Obj* t = newObj(CubeTexture);
+		t->w = t->h = ARG(1); t->levels = levelCount(t->w, t->h, ARG(2)); t->usage = ARG(3); t->fmt = ARG(4); t->pool = ARG(5); t->faces = 6;
+		allocLevels(t);
+		out(ARG(6), t);
+		SET(OK);
+		return;
+	}
+	case 23: case 24:                                              // CreateVertexBuffer / CreateIndexBuffer(len, usage, fvf|fmt, pool, pp)
+	{
+		Obj* b = newObj(m == 23 ? VB : IB);
+		b->size = ARG(1); b->usage = ARG(2); b->fvf = m == 23 ? ARG(3) : 0; b->fmt = m == 24 ? ARG(3) : 0; b->pool = ARG(4);
+		b->data = gmalloc(b->size ? b->size : 16);
+		memset(guest::host(b->data), 0, b->size);
+		out(ARG(5), b);
+		SET(OK);
+		return;
+	}
+	case 25: out(ARG(6), makeSurface(ARG(1), ARG(2), ARG(3), 1, 0)); SET(OK); return;   // CreateRenderTarget
+	case 26: out(ARG(5), makeSurface(ARG(1), ARG(2), ARG(3), 2, 0)); SET(OK); return;   // CreateDepthStencilSurface
+	case 27: out(ARG(4), makeSurface(ARG(1), ARG(2), ARG(3), 0, 2)); SET(OK); return;   // CreateImageSurface (system memory)
+	case 28:                                                       // CopyRects(src, rects, n, dst, points)
+	{
+		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(4));
+		if (!s || !d || s->fmt != d->fmt) { SET(s && d ? OK : INVALIDCALL); return; }
+		uint32_t sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w), bpx = isDxt(s->fmt) ? 0 : bitsPerPixel(s->fmt) / 8;
+		auto copy = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy) {
+			if (!bpx) { if (s->size == d->size) memcpy(guest::host(d->data), guest::host(s->data), s->size); return; }
+			for (uint32_t r = 0; r < h && y + r < s->h && dy + r < d->h; r++)
+				memcpy(guest::host(d->data + (dy + r) * dp + dx * bpx), guest::host(s->data + (y + r) * sp + x * bpx), std::min(w, std::min(s->w - x, d->w - dx)) * bpx);
+		};
+		if (!ARG(2) || !ARG(3)) copy(0, 0, s->w, s->h, 0, 0);
+		else
+			for (uint32_t i = 0; i < ARG(3); i++)
+			{
+				uint32_t r = ARG(2) + 16 * i;
+				uint32_t l = guest::load<uint32_t>(r), t = guest::load<uint32_t>(r + 4), rr = guest::load<uint32_t>(r + 8), b = guest::load<uint32_t>(r + 12);
+				uint32_t dx = ARG(5) ? guest::load<uint32_t>(ARG(5) + 8 * i) : l, dy = ARG(5) ? guest::load<uint32_t>(ARG(5) + 8 * i + 4) : t;
+				copy(l, t, rr - l, b - t, dx, dy);
+			}
+		dirty(d);
+		SET(OK);
+		return;
+	}
+	case 29:                                                       // UpdateTexture(src, dst)
+	{
+		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(2));
+		if (s && d && s->size == d->size) { memcpy(guest::host(d->data), guest::host(s->data), s->size); dirty(d); }
+		SET(OK);
+		return;
+	}
+	case 30: SET(OK); return;                                      // GetFrontBuffer
+	case 31:                                                       // SetRenderTarget(rt, ds)
+	{
+		if (Obj* r = objectAt(ARG(1))) st.renderTarget = r;
+		st.depth = objectAt(ARG(2));
+		SET(OK);
+		return;
+	}
+	case 32: addRef(st.renderTarget); out(ARG(1), st.renderTarget); SET(OK); return;
+	case 33: addRef(st.depth); out(ARG(1), st.depth); SET(st.depth ? OK : NOTAVAILABLE); return;
+	case 34: case 35: SET(OK); return;                             // Begin/EndScene
+	case 36: backend::clear(ARG(1), ARG(2), ARG(3), ARG(4), guest::load<float>(c->r[ESP] + 24), ARG(6)); SET(OK); return;
+	case 37: case 39:                                              // SetTransform / MultiplyTransform
+	{
+		uint32_t* t = st.transformOf(ARG(1));
+		if (t)
+		{
+			float in[16];
+			memcpy(in, guest::host(ARG(2)), 64);
+			if (m == 37) memcpy(t, in, 64);
+			else
+			{
+				float a[16], r[16];
+				memcpy(a, t, 64);
+				for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { r[i * 4 + j] = 0; for (int k = 0; k < 4; k++) r[i * 4 + j] += in[i * 4 + k] * a[k * 4 + j]; }
+				memcpy(t, r, 64);
+			}
+			st.transformVersion++;
+		}
+		SET(OK);
+		return;
+	}
+	case 38: { uint32_t* t = st.transformOf(ARG(1)); if (t) memcpy(guest::host(ARG(2)), t, 64); SET(t ? OK : INVALIDCALL); return; }
+	case 40: memcpy(st.viewport, guest::host(ARG(1)), 24); SET(OK); return;   // D3DVIEWPORT8 {X, Y, W, H, MinZ, MaxZ}
+	case 41: memcpy(guest::host(ARG(1)), st.viewport, 24); SET(OK); return;
+	case 42: memcpy(st.material, guest::host(ARG(1)), 68); st.lightVersion++; SET(OK); return;   // D3DMATERIAL8: 4 colours + power
+	case 43: memcpy(guest::host(ARG(1)), st.material, 68); SET(OK); return;
+	case 44: { Light& L = st.lights[ARG(1)]; memcpy(L.d, guest::host(ARG(2)), 104); st.lightVersion++; SET(OK); return; }   // D3DLIGHT8
+	case 45: { auto it = st.lights.find(ARG(1)); if (it == st.lights.end()) { SET(INVALIDCALL); return; } memcpy(guest::host(ARG(2)), it->second.d, 104); SET(OK); return; }
+	case 46: st.lights[ARG(1)].enabled = ARG(2) != 0; st.lightVersion++; SET(OK); return;
+	case 47: { auto it = st.lights.find(ARG(1)); guest::store<uint32_t>(ARG(2), it != st.lights.end() && it->second.enabled); SET(OK); return; }
+	case 48: if (ARG(1) < 6) memcpy(st.clipPlane[ARG(1)], guest::host(ARG(2)), 16); SET(OK); return;
+	case 49: if (ARG(1) < 6) memcpy(guest::host(ARG(2)), st.clipPlane[ARG(1)], 16); SET(OK); return;
+	case 50: if (ARG(1) < 256) { st.rs[ARG(1)] = ARG(2); st.stateVersion++; } SET(OK); return;   // SetRenderState
+	case 51: guest::store<uint32_t>(ARG(2), ARG(1) < 256 ? st.rs[ARG(1)] : 0); SET(OK); return;
+	case 52: SET(OK); return;                                      // BeginStateBlock (recording not modelled yet)
+	case 53: guest::store<uint32_t>(ARG(1), nextShader++); SET(OK); return;
+	case 54: case 55: case 56: SET(OK); return;                    // Apply / Capture / DeleteStateBlock
+	case 57: guest::store<uint32_t>(ARG(2), nextShader++); SET(OK); return;   // CreateStateBlock
+	case 58: case 59: SET(OK); return;
+	case 60: { Obj* t = ARG(1) < 8 ? st.tex[ARG(1)] : nullptr; addRef(t); out(ARG(2), t); SET(OK); return; }
+	case 61: if (ARG(1) < 8) { st.tex[ARG(1)] = objectAt(ARG(2)); st.stateVersion++; } SET(OK); return;   // SetTexture
+	case 62: guest::store<uint32_t>(ARG(3), ARG(1) < 8 && ARG(2) < 32 ? st.tss[ARG(1)][ARG(2)] : 0); SET(OK); return;
+	case 63: if (ARG(1) < 8 && ARG(2) < 32) { st.tss[ARG(1)][ARG(2)] = ARG(3); st.stateVersion++; } SET(OK); return;   // SetTextureStageState
+	case 64: guest::store<uint32_t>(ARG(1), 1); SET(OK); return;   // ValidateDevice: one pass
+	case 65: SET(0x00000001); return;                              // GetInfo: S_FALSE
+	case 66: case 67: case 68: SET(OK); return;
+	case 69: guest::store<uint32_t>(ARG(1), 0); SET(OK); return;
+	case 70:                                                       // DrawPrimitive(type, start, count)
+	{
+		DrawCall d; d.prim = ARG(1); d.start = ARG(2); d.count = ARG(3);
+		draw(d);
+		SET(OK);
+		return;
+	}
+	case 71:                                                       // DrawIndexedPrimitive(type, minIndex, numVertices, startIndex, count)
+	{
+		DrawCall d; d.prim = ARG(1); d.indexed = true; d.minIndex = ARG(2); d.numVertices = ARG(3); d.start = ARG(4); d.count = ARG(5);
+		draw(d);
+		SET(OK);
+		return;
+	}
+	case 72:                                                       // DrawPrimitiveUP(type, count, data, stride)
+	{
+		DrawCall d; d.prim = ARG(1); d.count = ARG(2); d.upVerts = ARG(3); d.upStride = ARG(4);
+		draw(d);
+		st.streams[0] = {};   // D3D8: the UP call leaves stream 0 unset
+		SET(OK);
+		return;
+	}
+	case 73:                                                       // DrawIndexedPrimitiveUP(type, minIndex, numVertices, count, idx, idxFmt, data, stride)
+	{
+		DrawCall d; d.prim = ARG(1); d.indexed = true; d.minIndex = ARG(2); d.numVertices = ARG(3); d.count = ARG(4);
+		d.upIdx = ARG(5); d.upIdxFmt = ARG(6); d.upVerts = ARG(7); d.upStride = ARG(8);
+		draw(d);
+		st.streams[0] = {};
+		st.indices = nullptr;
+		SET(OK);
+		return;
+	}
+	case 74: SET(OK); return;                                      // ProcessVertices
+	case 75:                                                       // CreateVertexShader(decl, function, pHandle, usage)
+	{
+		Shader* s = new Shader;
+		s->vertex = true;
+		for (uint32_t p = ARG(1); p; p += 4) { uint32_t t = guest::load<uint32_t>(p); s->decl.push_back(t); if (t == 0xffffffffu || s->decl.size() > 4096) break; }
+		if (ARG(2)) for (uint32_t p = ARG(2);; p += 4) { uint32_t t = guest::load<uint32_t>(p); s->code.push_back(t); if (t == 0x0000ffffu || s->code.size() > 65536) break; }
+		uint32_t h = 0x80000001u + 2 * (uint32_t)st.shaders.size();   // odd: never an FVF code
+		st.shaders[h] = s;
+		guest::store<uint32_t>(ARG(3), h);
+		log("d3d8: vertex shader %08x: %zu declaration tokens, %zu code tokens%s", h, s->decl.size(), s->code.size(), ARG(2) ? "" : " (fixed-function with a declaration)");
+		SET(OK);
+		return;
+	}
+	case 76: st.vs = ARG(1); st.stateVersion++; SET(OK); return;   // SetVertexShader: FVF or handle
+	case 77: guest::store<uint32_t>(ARG(1), st.vs); SET(OK); return;
+	case 78: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { backend::destroyShader(it->second); delete it->second; st.shaders.erase(it); } SET(OK); return; }
+	case 79: case 91:                                              // Set{Vertex,Pixel}ShaderConstant(reg, data, count)
+	{
+		float* dst = m == 79 ? st.vsConst : st.psConst;
+		uint32_t lim = m == 79 ? 96 : 8;
+		for (uint32_t i = 0; i < ARG(3) && ARG(1) + i < lim; i++) memcpy(dst + 4 * (ARG(1) + i), guest::host(ARG(2) + 16 * i), 16);
+		SET(OK);
+		return;
+	}
+	case 80: case 92:
+	{
+		float* src = m == 80 ? st.vsConst : st.psConst;
+		uint32_t lim = m == 80 ? 96 : 8;
+		for (uint32_t i = 0; i < ARG(3) && ARG(1) + i < lim; i++) memcpy(guest::host(ARG(2) + 16 * i), src + 4 * (ARG(1) + i), 16);
+		SET(OK);
+		return;
+	}
+	case 81: case 82: case 93: guest::store<uint32_t>(ARG(3), 0); SET(OK); return;
+	case 83: if (ARG(1) < 16) { st.streams[ARG(1)] = {objectAt(ARG(2)), ARG(3)}; } SET(OK); return;   // SetStreamSource(n, vb, stride)
+	case 84: { Stream s = ARG(1) < 16 ? st.streams[ARG(1)] : Stream{}; addRef(s.vb); out(ARG(2), s.vb); guest::store<uint32_t>(ARG(3), s.stride); SET(OK); return; }
+	case 85: st.indices = objectAt(ARG(1)); st.baseVertex = ARG(2); SET(OK); return;   // SetIndices(ib, baseVertexIndex)
+	case 86: addRef(st.indices); out(ARG(1), st.indices); guest::store<uint32_t>(ARG(2), st.baseVertex); SET(OK); return;
+	case 87:                                                       // CreatePixelShader(function, pHandle)
+	{
+		Shader* s = new Shader;
+		for (uint32_t p = ARG(1);; p += 4) { uint32_t t = guest::load<uint32_t>(p); s->code.push_back(t); if (t == 0x0000ffffu || s->code.size() > 65536) break; }
+		uint32_t h = 0x90000001u + 2 * (uint32_t)st.shaders.size();
+		st.shaders[h] = s;
+		guest::store<uint32_t>(ARG(2), h);
+		log("d3d8: pixel shader %08x: %zu code tokens (version %08x)", h, s->code.size(), s->code.empty() ? 0 : s->code[0]);
+		SET(OK);
+		return;
+	}
+	case 88: st.ps = ARG(1); st.stateVersion++; SET(OK); return;
+	case 89: guest::store<uint32_t>(ARG(1), st.ps); SET(OK); return;
+	case 90: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { backend::destroyShader(it->second); delete it->second; st.shaders.erase(it); } SET(OK); return; }
+	case 94: case 95: case 96: SET(NOTAVAILABLE); return;          // patches
+	}
+	SET(NOTAVAILABLE);
+}
+
+static void resourceMethod(CPU* c, Obj* o, int m)
+{
+	// common resource part (indexes 3..10)
+	switch (m)
+	{
+	case 3: addRef(theDevice); out(ARG(1), theDevice); SET(OK); return;   // GetDevice
+	case 4: case 6: SET(OK); return;                               // Set/FreePrivateData
+	case 5: SET(0x88760866u); return;                              // GetPrivateData: D3DERR_NOTFOUND
+	case 7: { uint32_t p = o->priority; o->priority = ARG(1); SET(p); return; }
+	case 8: SET(o->priority); return;
+	case 9: return;                                                // PreLoad (void)
+	case 10: SET(o->kind == Texture ? 3 : o->kind == VolumeTexture ? 4 : o->kind == CubeTexture ? 5 : o->kind == VB ? 6 : o->kind == IB ? 7 : 1); return;
+	}
+	if (o->kind == VB || o->kind == IB)
+	{
+		switch (m)
+		{
+		case 11:                                                   // Lock(offset, size, ppData, flags)
+			guest::store<uint32_t>(ARG(3), o->data + std::min(ARG(1), o->size));
+			o->locked = true;
+			SET(OK);
+			return;
+		case 12: o->locked = false; o->version++; SET(OK); return;  // Unlock
+		case 13:                                                   // GetDesc: D3DVERTEXBUFFER_DESC {Format, Type, Usage, Pool, Size, FVF} / D3DINDEXBUFFER_DESC (no FVF)
+		{
+			uint32_t p = ARG(1);
+			guest::store<uint32_t>(p, o->kind == VB ? 100 : o->fmt); guest::store<uint32_t>(p + 4, o->kind == VB ? 6 : 7);
+			guest::store<uint32_t>(p + 8, o->usage); guest::store<uint32_t>(p + 12, o->pool); guest::store<uint32_t>(p + 16, o->size);
+			if (o->kind == VB) guest::store<uint32_t>(p + 20, o->fvf);
+			SET(OK);
+			return;
+		}
+		}
+		SET(NOTAVAILABLE);
+		return;
+	}
+	// textures: SetLOD 11, GetLOD 12, GetLevelCount 13, GetLevelDesc 14, Get*Level 15, Lock 16, Unlock 17, AddDirty 18
+	bool cube = o->kind == CubeTexture;
+	switch (m)
+	{
+	case 11: SET(0); return;
+	case 12: SET(0); return;
+	case 13: SET(o->levels); return;
+	case 14:
+		if (ARG(1) >= o->levels) { SET(INVALIDCALL); return; }
+		surfaceDesc(ARG(2), o->fmt, 1, o->usage, o->pool, std::max(1u, o->w >> ARG(1)), std::max(1u, o->h >> ARG(1)));
+		SET(OK);
+		return;
+	case 15:
+	{
+		uint32_t face = cube ? ARG(1) : 0, level = cube ? ARG(2) : ARG(1), pp = cube ? ARG(3) : ARG(2);
+		if (level >= o->levels || face >= o->faces) { SET(INVALIDCALL); return; }
+		Obj* s = levelSurface(o, face, level);
+		addRef(s);
+		out(pp, s);
+		SET(OK);
+		return;
+	}
+	case 16:
+	{
+		uint32_t face = cube ? ARG(1) : 0, level = cube ? ARG(2) : ARG(1);
+		uint32_t a = cube ? 3 : 2;
+		if (level >= o->levels) { SET(INVALIDCALL); return; }
+		Obj* s = levelSurface(o, face, level);
+		lockRect(s, ARG(a), ARG(a + 1), ARG(a + 2));
+		SET(OK);
+		return;
+	}
+	case 17: dirty(o); SET(OK); return;
+	case 18: dirty(o); SET(OK); return;
+	}
+	SET(NOTAVAILABLE);
+}
+
+static void surfaceMethod(CPU* c, Obj* s, int m)
+{
+	switch (m)
+	{
+	case 3: addRef(theDevice); out(ARG(1), theDevice); SET(OK); return;
+	case 4: case 6: SET(OK); return;
+	case 5: SET(0x88760866u); return;
+	case 7: if (s->container) { addRef(s->container); out(ARG(2), s->container); SET(OK); } else { addRef(theDevice); out(ARG(2), theDevice); SET(OK); } return;   // GetContainer
+	case 8: surfaceDesc(ARG(1), s->fmt, 1, s->usage, s->pool, s->w, s->h); SET(OK); return;
+	case 9: lockRect(s, ARG(1), ARG(2), ARG(3)); SET(OK); return;
+	case 10: s->locked = false; dirty(s); SET(OK); return;
+	}
+	SET(NOTAVAILABLE);
+}
+
+static void method(CPU* c)
+{
+	uint32_t user = imports::current->user;
+	Kind k = (Kind)(user >> 8);
+	int m = (int)(user & 0xff);
+	std::lock_guard<std::recursive_mutex> l(mu);
+	Obj* o = objectAt(ARG(0));
+	if (!o) { log("d3d8: %s::%d on unknown object %08x", kindName(k), m, ARG(0)); SET(INVALIDCALL); return; }
+	if (verbose())
+	{
+		static int n = 0;
+		if (n++ < 3000) log("d3d8: %s", imports::current->name.c_str());
+	}
+	if (m <= 2) { unknownCommon(c, o, m); return; }
+	switch (o->kind)
+	{
+	case D3D: d3dMethod(c, o, m); return;
+	case Device: deviceMethod(c, o, m); return;
+	case Surface: surfaceMethod(c, o, m); return;
+	default: resourceMethod(c, o, m); return;
+	}
+}
+
+// ---- draw / present: counted here, drawn by the backend
+void draw(const DrawCall& d)
+{
+	draws++;
+	drawsFrame++;
+	backend::draw(d);
+}
+void present()
+{
+	frames++;
+	backend::present();
+	static auto last = std::chrono::steady_clock::now();
+	static auto logT = last;
+	auto now = std::chrono::steady_clock::now();
+	if (frames <= 3 || now - logT > std::chrono::seconds(10))
+	{
+		logT = now;
+		log("d3d8: frame %llu, %llu draws in it, %llu draws so far", (unsigned long long)frames, (unsigned long long)drawsFrame, (unsigned long long)draws);
+	}
+	drawsFrame = 0;
+	// without a GPU behind it yet: pace like a 60 Hz display, so the game loop does not spin
+	if (!backend::paced())
+	{
+		auto next = last + std::chrono::microseconds(16667);
+		if (next > now) std::this_thread::sleep_until(next);
+		last = std::chrono::steady_clock::now();
+	}
+}
+}
+
+// ---- d3d8.dll
+IMP_ID("d3d8.dll", "Direct3DCreate8", Direct3DCreate8, 4)
+{
+	using namespace d3d8;
+	std::lock_guard<std::recursive_mutex> l(mu);
+	static bool tables = false;
+	if (!tables) { makeVtables(); tables = true; }
+	Obj* o = newObj(D3D);
+	log("Direct3DCreate8(%u)", ARG(0));
+	SET(o->addr);
+}
