@@ -262,7 +262,13 @@ IMP_STD(K, LocalFileTimeToFileTime, 2)
 IMP_STD(K, GetFileAttributesA, 1)
 {
 	struct stat st;
-	if (stat(hostPath(gstr(ARG(0))).c_str(), &st)) { setLastError(2); SET(0xffffffffu); return; }
+	std::string w = gstr(ARG(0)), hp = hostPath(w);
+	if (stat(hp.c_str(), &st))
+	{
+		static int misses = 0;
+		if (misses++ < 60) log("GetFileAttributesA: no '%s' -> '%s'", ansiToUtf8(w).c_str(), hp.c_str());
+		setLastError(2); SET(0xffffffffu); return;
+	}
 	SET(S_ISDIR(st.st_mode) ? 0x10 : 0x80);
 }
 IMP_STD(K, GetFileAttributesW, 1)

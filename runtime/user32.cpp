@@ -847,6 +847,29 @@ IMP_STD(U, CreateDialogIndirectParamA, 5)
 	uint32_t dlg = createDialog(c, ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), defId);
 	if (dlg)
 	{
+		// an error window: its text goes into the log (it is the game's error report); the start-up dialog that the
+		// game shows again after it is then answered with Quit, so a failing start does not loop forever
+		static bool sawError = false;
+		{
+			std::lock_guard<std::recursive_mutex> g(mu);
+			Wnd* d = wnd(dlg);
+			bool isError = d && lower(d->text).find("error") != std::string::npos;
+			if (isError)
+			{
+				sawError = true;
+				for (auto& [h, w] : wnds)
+					if (!w.destroyed && w.parent == dlg && lower(w.cls) == "edit" && !w.text.empty())
+					{
+						std::string t = ansiToUtf8(w.text);
+						for (auto& ch : t) if (ch == '\r') ch = ' ';
+						size_t a = 0;
+						while (a < t.size() && a < 4000) { size_t b = t.find('\n', a); if (b == std::string::npos) b = t.size(); if (b > a) log("error window: %s", t.substr(a, b - a).c_str()); a = b + 1; }
+					}
+			}
+			else if (sawError)
+				for (auto& [h, w] : wnds)
+					if (!w.destroyed && w.parent == dlg && lower(w.cls) == "button" && lower(w.text).find("quit") != std::string::npos) { defId = w.id; log("dialog: the game failed before, answering Quit"); }
+		}
 		// answer it: the default button (IDOK when the template names none)
 		uint32_t btn = 0;
 		{ std::lock_guard<std::recursive_mutex> g(mu); for (auto& [h, w] : wnds) if (!w.destroyed && w.parent == dlg && w.id == defId) btn = h; }

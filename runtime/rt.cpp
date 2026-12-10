@@ -336,7 +336,21 @@ void closeHandle(uint32_t h)
 // ---- paths: Windows path -> host path, case-insensitive
 namespace
 {
-std::string lowerStr(std::string s) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); }); return s; }
+// case folding of a UTF-8 file name: ASCII and Cyrillic (file names of the Russian release)
+std::string lowerStr(std::string s)
+{
+	bool hi = false;
+	for (unsigned char ch : s) if (ch >= 0x80) hi = true;
+	if (!hi) { std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); }); return s; }
+	std::u16string w = utf8to16(s);
+	for (auto& ch : w)
+	{
+		if (ch >= 'A' && ch <= 'Z') ch += 32;
+		else if (ch >= 0x410 && ch <= 0x42f) ch += 32;
+		else if (ch >= 0x400 && ch <= 0x40f) ch += 80;
+	}
+	return utf16to8(w);
+}
 
 std::string resolveCI(const std::string& root, const std::string& rel)
 {
@@ -410,9 +424,56 @@ bool setCurrentDir(const std::string& win)
 	cwd = f;
 	return true;
 }
+// ---- code page 1251 (the game's "ANSI" strings) <-> UTF-8 (host file names)
+static char16_t cp1251Char(unsigned char ch)
+{
+	static const uint16_t hi[64] = {0x402,0x403,0x201A,0x453,0x201E,0x2026,0x2020,0x2021,0x20AC,0x2030,0x409,0x2039,0x40A,0x40C,0x40B,0x40F,
+		0x452,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,0x98,0x2122,0x459,0x203A,0x45A,0x45C,0x45B,0x45F,
+		0xA0,0x40E,0x45E,0x408,0xA4,0x490,0xA6,0xA7,0x401,0xA9,0x404,0xAB,0xAC,0xAD,0xAE,0x407,
+		0xB0,0xB1,0x406,0x456,0x491,0xB5,0xB6,0xB7,0x451,0x2116,0x454,0xBB,0x458,0x405,0x455,0x457};
+	if (ch < 0x80) return ch;
+	if (ch < 0xc0) return hi[ch - 0x80];
+	return (char16_t)(0x410 + (ch - 0xc0));
+}
+static bool validUtf8(const std::string& s)
+{
+	for (size_t i = 0; i < s.size();)
+	{
+		unsigned char ch = (unsigned char)s[i];
+		int n = ch < 0x80 ? 0 : (ch & 0xe0) == 0xc0 ? 1 : (ch & 0xf0) == 0xe0 ? 2 : (ch & 0xf8) == 0xf0 ? 3 : -1;
+		if (n < 0 || i + n >= s.size() + (n ? 0 : 1)) return false;
+		for (int k = 1; k <= n; k++) if (i + k >= s.size() || ((unsigned char)s[i + k] & 0xc0) != 0x80) return false;
+		i += n + 1;
+	}
+	return true;
+}
+std::string ansiToUtf8(const std::string& s)
+{
+	bool hi = false;
+	for (unsigned char ch : s) if (ch >= 0x80) hi = true;
+	if (!hi || validUtf8(s)) return s;   // already UTF-8 (paths from the wide functions)
+	std::u16string w;
+	for (unsigned char ch : s) w += cp1251Char(ch);
+	return utf16to8(w);
+}
+std::string utf8ToAnsi(const std::string& s)
+{
+	bool hi = false;
+	for (unsigned char ch : s) if (ch >= 0x80) hi = true;
+	if (!hi || !validUtf8(s)) return s;
+	std::string out;
+	for (char16_t ch : utf8to16(s))
+	{
+		if (ch < 0x80) { out += (char)ch; continue; }
+		int b = -1;
+		for (int k = 0x80; k < 0x100; k++) if (cp1251Char((unsigned char)k) == ch) { b = k; break; }
+		out += b < 0 ? '?' : (char)b;
+	}
+	return out;
+}
 std::string hostPath(const std::string& win)
 {
-	std::string p = fullWinPath(win);
+	std::string p = fullWinPath(ansiToUtf8(win));
 	std::replace(p.begin(), p.end(), '\\', '/');
 	p = p.substr(2);   // drive letter (everything is on C:)
 	while (!p.empty() && p[0] == '/') p.erase(0, 1);

@@ -65,6 +65,8 @@ std::string gstrn(uint32_t a, uint32_t n);
 std::u16string gwstr(uint32_t a);
 std::string utf16to8(const std::u16string& s);
 std::u16string utf8to16(const std::string& s);
+std::string ansiToUtf8(const std::string& s);   // cp1251 game strings -> UTF-8 host names (UTF-8 input kept)
+std::string utf8ToAnsi(const std::string& s);
 uint32_t putStr(uint32_t dst, const std::string& s);      // writes with NUL, returns length
 uint32_t putWStr(uint32_t dst, const std::u16string& s);
 uint32_t newStr(const std::string& s);                    // heap copy

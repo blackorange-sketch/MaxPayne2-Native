@@ -857,7 +857,7 @@ static void fillFind(uint32_t out, const std::string& hp, const std::string& nam
 	guest::store<uint64_t>(out + 20, toFileTime(st.st_mtime));
 	guest::store<uint32_t>(out + 28, (uint32_t)((uint64_t)st.st_size >> 32));
 	guest::store<uint32_t>(out + 32, (uint32_t)st.st_size);
-	if (wide) putWStr(out + 44, utf8to16(name)); else putStr(out + 44, name);
+	if (wide) putWStr(out + 44, utf8to16(name)); else putStr(out + 44, utf8ToAnsi(name));
 }
 static bool wildMatch(const char* p, const char* s)
 {
@@ -886,7 +886,7 @@ static void findFirst(CPU* c, const std::string& winPattern, uint32_t out, bool 
 	fillFind(out, hp, fo->names[fo->pos++], wide);
 	SET(newHandle(fo, KFind));
 }
-IMP_STD(K, FindFirstFileA, 2) { findFirst(c, gstr(ARG(0)), ARG(1), false); }
+IMP_STD(K, FindFirstFileA, 2) { findFirst(c, ansiToUtf8(gstr(ARG(0))), ARG(1), false); }
 IMP_STD(K, FindFirstFileW, 2) { findFirst(c, utf16to8(gwstr(ARG(0))), ARG(1), true); }
 IMP_STD(K, FindNextFileW, 2)
 {
