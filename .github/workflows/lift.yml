@@ -70,9 +70,10 @@ jobs:
 
       # Bring-up: the lifted game against the runtime on the Linux runner (no graphics yet) - how far start-up gets
       - name: PC run
+        continue-on-error: true
         run: |
-          cmake -S runtime -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIFTED_DIR=$PWD/lifted >/dev/null
-          ninja -C build mp2run
+          cmake -S runtime -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIFTED_DIR=$PWD/lifted > pc-build.log 2>&1
+          ninja -C build mp2run >> pc-build.log 2>&1 || { grep -E 'error|FAILED|undefined' pc-build.log | head -30 > pc-run.log; tail -20 pc-build.log >> pc-run.log; cat pc-run.log; exit 1; }
           mkdir -p data
           MP2_WATCHDOG=120 timeout 150 ./build/mp2run pl game data > pc-run.log 2>&1 || true
           grep -v '^-- thread' pc-run.log | tail -40
@@ -85,11 +86,12 @@ jobs:
           {
             echo '### Lifter coverage'; echo '```'; sed -n '1,/^unsupported by mnemonic/p' lift-stats.txt 2>/dev/null || echo 'no report: an earlier step failed'; echo '```'
             echo '### Win32 imports for the runtime'; echo '```'; grep -E '^(host|[A-Z0-9]+\.DLL)' host-imports.txt 2>/dev/null || true; echo '```'
-            echo '### PC run (end of the log)'; echo '```'; grep -v '^-- thread' pc-run.log 2>/dev/null | tail -25 || echo 'no run'; echo; cat pc-run-ring.txt 2>/dev/null; echo '```'
+            echo '### PC run (end of the log)'; echo '```'; grep -v '^-- thread' pc-run.log 2>/dev/null | tail -25 || echo 'no run'; echo; cat pc-run-ring.txt 2>/dev/null || true; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Only statistics (counts, mnemonics, import names) leave the job, no game code.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: lift-report
           path: |

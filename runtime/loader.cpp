@@ -193,21 +193,24 @@ bool load(const std::string& dir, std::string& err)
 	return true;
 }
 
-// DllMain(hinst, DLL_PROCESS_ATTACH, 0) of every DLL, each after the DLLs it imports from.
+// DllMain(hinst, DLL_PROCESS_ATTACH, 0) of a DLL, after the DLLs it imports from. Only the DLLs MaxPayne2.exe needs
+// start with the process; the others (the render driver, found by e2mfc with FindFirstFile) start at LoadLibrary.
+static std::set<Module*> started;
+bool initModule(CPU* c, Module* m)
+{
+	if (started.count(m)) return m->initOk;
+	started.insert(m);
+	for (Module* d : m->deps) if (!initModule(c, d)) return false;
+	if (m->name.size() > 4 && lower(m->name.substr(m->name.size() - 4)) == ".exe") return m->initOk = true;
+	rt::log("DllMain %s (%08x)", m->name.c_str(), m->entry);
+	m->initOk = rt::callGuestRet(c, m->entry, {m->base, 1u, 0u}, 12) != 0;
+	if (!m->initOk) rt::log("DllMain of %s failed", m->name.c_str());
+	return m->initOk;
+}
 bool initDlls(CPU* c)
 {
-	std::set<Module*> done;
-	bool ok = true;
-	std::function<void(Module*)> init = [&](Module* m) {
-		if (!ok || !done.insert(m).second) return;
-		for (Module* d : m->deps) init(d);
-		if (m->name.size() > 4 && lower(m->name.substr(m->name.size() - 4)) == ".exe") return;
-		rt::log("DllMain %s (%08x)", m->name.c_str(), m->entry);
-		uint32_t r = rt::callGuestRet(c, m->entry, {m->base, 1u, 0u}, 12);
-		if (!r) { rt::log("DllMain of %s failed", m->name.c_str()); ok = false; }
-	};
-	for (auto& m : mods) init(&m);
-	return ok;
+	Module* exe = find("MaxPayne2.exe");
+	return exe && initModule(c, exe);
 }
 }
 
@@ -247,7 +250,14 @@ IMP_STD(K, GetModuleFileNameW, 3)
 }
 static void loadLibrary(CPU* c, const std::string& n)
 {
-	if (auto* m = loader::find(n)) { log("LoadLibrary(%s) -> %08x", n.c_str(), m->base); SET(m->base); return; }
+	if (auto* m = loader::find(n))
+	{
+		bool ok = loader::initModule(c, m);
+		log("LoadLibrary(%s) -> %08x%s", n.c_str(), m->base, ok ? "" : " (DllMain failed: not loaded)");
+		if (!ok) { setLastError(1114); SET(0); return; }   // ERROR_DLL_INIT_FAILED
+		SET(m->base);
+		return;
+	}
 	std::string l = loader::lower(loader::baseName(n));
 	// Direct3D 8 and Bink belong to the original render driver, which is replaced: not available
 	static const std::set<std::string> missing = {"d3d8.dll", "d3d8d.dll", "binkw32.dll"};

@@ -272,11 +272,24 @@ int main(int argc, char** argv)
 		--it;
 		return va < it->first + it->second;
 	};
+	// right after a decoded unconditional jump or ret (jmp rel, jmp [mem] / reg, ret): e.g. `push offset fn; call atexit`
+	// where fn follows an import thunk `jmp [iat]`
+	auto afterJump = [&](uint32_t v) {
+		for (uint32_t k = 1; k <= 15; k++)
+		{
+			auto it = insnSize.find(v - k);
+			if (it == insnSize.end() || it->second != k) continue;
+			uint8_t b[2] = {};
+			readVA(v - k, b, 2);
+			return b[0] == 0xe9 || b[0] == 0xeb || b[0] == 0xc3 || b[0] == 0xc2 || (b[0] == 0xff && ((b[1] >> 3) & 7) == 4);
+		}
+		return false;
+	};
 	for (bool again = true; again;)
 	{
 		again = false;
 		for (uint32_t v : immCand)
-			if (!funcs.count(v) && !seenInsn.count(v) && !covered(v) && !covered(v - 1))
+			if (!funcs.count(v) && !seenInsn.count(v) && !covered(v) && (!covered(v - 1) || afterJump(v)))
 			{ addFunc(v); st["imm_code_seed3"]++; again = true; }
 		if (again) drain();
 	}
