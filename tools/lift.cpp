@@ -991,6 +991,23 @@ struct Gen
 			e.line("}");
 			break;
 		case X86_INS_BT: case X86_INS_BTS: case X86_INS_BTR: case X86_INS_BTC:
+			if (op(0).type == X86_OP_MEM && (sz == 4 || sz == 2))
+			{
+				// memory form: an immediate index stays in the operand; a register index is a signed bit offset from the
+				// operand's address (MSVC's strpbrk/strspn build a 256-bit set on the stack with `bts [esp], eax`)
+				bool regIdx = op(1).type == X86_OP_REG;
+				std::string w = sz == 4 ? "32" : "16";
+				e.line("{ uint32_t ea_ = " + e.ea(op(0)) + ";");
+				if (regIdx) e.line("int32_t bo_ = (int32_t)(" + std::string(sz == 4 ? "" : "(int16_t)") + e.rd(op(1), nullptr, sz) + "); ea_ += (uint32_t)((bo_ >> " + (sz == 4 ? "5" : "4") + ") * " + std::to_string(sz) + "); unsigned n = (unsigned)bo_ & " + (sz == 4 ? "31" : "15") + ";");
+				else e.line("unsigned n = " + e.rd(op(1), nullptr, 4) + " & " + (sz == 4 ? "31" : "15") + ";");
+				e.line("uint32_t v_ = G" + w + "(ea_);");
+				e.flag(CF, "v_ >> n & 1");
+				if (id == X86_INS_BTS) e.line("S" + w + "(ea_, v_ | (1u << n));");
+				if (id == X86_INS_BTR) e.line("S" + w + "(ea_, v_ & ~(1u << n));");
+				if (id == X86_INS_BTC) e.line("S" + w + "(ea_, v_ ^ (1u << n));");
+				e.line("}");
+				break;
+			}
 			if (op(0).type != X86_OP_REG || sz != 4) { ok = false; break; }
 			e.line("{ unsigned n = " + e.rd(op(1), nullptr, 4) + " & 31;");
 			e.flag(CF, e.rd(op(0)) + " >> n & 1");
@@ -1209,6 +1226,7 @@ struct Gen
 			if (isST(op(0))) e.line(fmt("{ double v = ST(c, %d); fpush(c, v); }", sti(op(0))));
 			else if (op(0).size == 4) e.line("fpush(c, (double)ldf32(" + e.ea(op(0)) + "));");
 			else if (op(0).size == 8) e.line("fpush(c, ldf64(" + e.ea(op(0)) + "));");
+			else if (op(0).size == 10) e.line("fpush(c, ldf80(" + e.ea(op(0)) + "));");   // extended precision, kept as double
 			else ok = false;
 			break;
 		case X86_INS_FILD:
@@ -1229,6 +1247,7 @@ struct Gen
 			if (isST(op(0))) e.line(fmt("ST(c, %d) = ST(c, 0);", sti(op(0))));
 			else if (op(0).size == 4) e.line("stf32(" + e.ea(op(0)) + ", (float)ST(c, 0));");
 			else if (op(0).size == 8) e.line("stf64(" + e.ea(op(0)) + ", ST(c, 0));");
+			else if (op(0).size == 10 && pop) e.line("stf80(" + e.ea(op(0)) + ", ST(c, 0));");
 			else { ok = false; break; }
 			if (pop) e.line("fpop(c);");
 			break;

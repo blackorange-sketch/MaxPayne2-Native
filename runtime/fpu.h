@@ -10,6 +10,33 @@ static inline float ldf32(uint32_t a) { return guest::load<float>(a); }
 static inline double ldf64(uint32_t a) { return guest::load<double>(a); }
 static inline void stf32(uint32_t a, float v) { guest::store<float>(a, v); }
 static inline void stf64(uint32_t a, double v) { guest::store<double>(a, v); }
+// 80-bit extended (fld/fstp tbyte, MSVCR71's float formatting): sign/exponent(15) + explicit 64-bit mantissa
+static inline double ldf80(uint32_t a)
+{
+	uint64_t m = guest::load<uint64_t>(a);
+	uint16_t se = guest::load<uint16_t>(a + 8);
+	int e = se & 0x7fff;
+	double s = (se & 0x8000) ? -1.0 : 1.0;
+	if (e == 0 && m == 0) return s * 0.0;
+	if (e == 0x7fff) return (m << 1) ? NAN : s * INFINITY;
+	return s * std::ldexp((double)m, e - 16383 - 63);
+}
+static inline void stf80(uint32_t a, double v)
+{
+	uint64_t m = 0;
+	uint16_t se = std::signbit(v) ? 0x8000 : 0;
+	if (std::isnan(v)) { se |= 0x7fff; m = 0xc000000000000000ull; }
+	else if (std::isinf(v)) { se |= 0x7fff; m = 0x8000000000000000ull; }
+	else if (v != 0)
+	{
+		int e;
+		double f = std::frexp(std::fabs(v), &e);   // v = f * 2^e, f in [0.5, 1)
+		m = (uint64_t)std::ldexp(f, 64);
+		se |= (uint16_t)(e - 1 + 16383);
+	}
+	guest::store<uint64_t>(a, m);
+	guest::store<uint16_t>(a + 8, se);
+}
 static inline X128 ld128(uint32_t a) { return guest::load<X128>(a); }
 static inline void st128(uint32_t a, const X128& v) { guest::store<X128>(a, v); }
 

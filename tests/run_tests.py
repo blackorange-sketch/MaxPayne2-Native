@@ -184,6 +184,12 @@ for op in ["fcomi st0, st1", "fcomip st0, st1", "fucomi st0, st1", "fucomip st0,
 T("x87 fcom mem", FP("0x27f") + "fst qword [0x2000f1c]\nfcomp qword [0x2000f1c]\nfnstsw ax\nand eax, 0x4500" + stores(1))
 T("x87 fcom sahf", FP("0x27f") + "fcompp\nfnstsw ax\nand eax, 0x4500\nsahf", 0x45, 0)
 T("x87 misc", FP("0x27f") + "fxch\nfincstp\nfdecstp" + stores(2))
+# bit tests on memory: immediate index, register index beyond the dword (signed offsets), 16-bit form
+T("bts [mem], reg", "mov esi, 0x2000100\nmov dword [esi], 0\nmov dword [esi+4], 0\nmov eax, 37\nbts dword [esi], eax\nmov eax, 3\nbts dword [esi], eax\nbt dword [esi], eax\nmov eax, [esi]\nmov ebx, [esi+4]", 0, 0)
+T("btr/btc [mem], imm", "mov esi, 0x2000100\nmov dword [esi], 0xffffffff\nbtr dword [esi], 5\nbtc dword [esi], 31\nmov eax, [esi]", 0, 0)
+T("bt [mem], neg reg", "mov esi, 0x2000108\nmov dword [esi-4], 0x80\nmov ecx, -25\nbt dword [esi], ecx\nsetc al\nmovzx eax, al", 0, 0)
+# 80-bit loads/stores (values exact in double)
+T("x87 fld/fstp tbyte", FP("0x27f") + "fstp tword [0x2000f40]\nfld tword [0x2000f40]\nfstp qword [0x2000f50]\nfstp tword [0x2000f60]", 0, 0)
 # pusha/popa (Max Payne 2's CPU detection uses the 16-bit forms): the saved block and the restored registers
 T("pushad/popad", "pushad\nmov eax, [esp+12]\nsub eax, esp\nmov [0x2000f00], eax\nmov eax, [esp+28]\nmov [0x2000f04], eax\nmov eax, [esp]\nmov [0x2000f08], eax\nxor eax, eax\nxor ecx, ecx\nxor edi, edi\npopad", 0, 0)
 T("pushaw/popaw", "o16 pusha\nmovzx eax, word [esp+14]\nmov [0x2000f00], eax\nmovzx eax, word [esp]\nmov [0x2000f04], eax\nmov eax, 0x12345678\nmov edi, 0x9abcdef0\no16 popa", 0, 0)
