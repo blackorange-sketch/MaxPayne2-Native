@@ -25,7 +25,8 @@ jobs:
         env: { TOKEN: '${{ secrets.GAME_REPO_TOKEN }}' }
         run: |
           [ -n "$TOKEN" ] || { echo "::error::secret GAME_REPO_TOKEN is not set (a token that can read blackorange-sketch/mp2-private)"; exit 1; }
-          git clone -q --depth 1 "https://x-access-token:${TOKEN}@github.com/blackorange-sketch/mp2-private" priv
+          git clone -q --depth 1 "https://x-access-token:${TOKEN}@github.com/blackorange-sketch/mp2-private" priv || {
+            echo "::error::GAME_REPO_TOKEN cannot read blackorange-sketch/mp2-private: the token needs that repository selected and Contents: Read-only (or it expired)"; exit 1; }
           (cd priv/game && sha256sum -c SHA256SUMS --quiet) && mv priv/game game && rm -rf priv
 
       - name: Build Capstone
@@ -72,8 +73,8 @@ jobs:
         if: always()
         run: |
           {
-            echo '### Lifter coverage'; echo '```'; sed -n '1,/^unsupported by mnemonic/p' lift-stats.txt 2>/dev/null; echo '```'
-            echo '### Win32 imports for the runtime'; echo '```'; grep -E '^(host|[A-Z0-9]+\.DLL)' host-imports.txt 2>/dev/null; echo '```'
+            echo '### Lifter coverage'; echo '```'; sed -n '1,/^unsupported by mnemonic/p' lift-stats.txt 2>/dev/null || echo 'no report: an earlier step failed'; echo '```'
+            echo '### Win32 imports for the runtime'; echo '```'; grep -E '^(host|[A-Z0-9]+\.DLL)' host-imports.txt 2>/dev/null || true; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Only statistics (counts, mnemonics, import names) leave the job, no game code.
