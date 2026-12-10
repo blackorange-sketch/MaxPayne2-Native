@@ -300,6 +300,27 @@ int main(int argc, char** argv)
 			{ addFunc(v); st["imm_code_seed3"]++; again = true; }
 		if (again) drain();
 	}
+	// Data inside code sections (MFC71 keeps its message maps and runtime-class records in .text): aligned values in
+	// bytes no decoded instruction covers that point at code nothing covers either are function pointers.
+	for (bool again = true; again;)
+	{
+		again = false;
+		for (auto& sec : secs)
+		{
+			if (!(sec.flags & 0x20000000)) continue;
+			for (uint32_t o = 0; o + 4 <= sec.rsize; o += 4)
+			{
+				uint32_t a = imageBase + sec.va + o;
+				if (covered(a) || covered(a + 3)) continue;
+				uint32_t v = rd<uint32_t>(sec.raw + o);
+				if (v < imageBase || !isCode(v) || funcs.count(v) || seenInsn.count(v) || covered(v)) continue;
+				addFunc(v);
+				st["code_data_ptr_seed"]++;
+				again = true;
+			}
+		}
+		if (again) drain();
+	}
 	// Prologue sweep: right after a decoded jmp/ret, at any alignment, bytes no instruction covers that start like an
 	// MSVC function (push ebp; mov ebp, esp / push -1; push handler / mov eax, FuncInfo; call __EH_prolog). MFC keeps
 	// runs of small stubs that are only reached through pointers computed at run time.
