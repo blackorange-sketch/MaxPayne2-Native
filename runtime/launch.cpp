@@ -54,12 +54,12 @@ int launch()
 	sigaction(SIGSEGV, &sa, nullptr);
 	sigaction(SIGBUS, &sa, nullptr);
 
-	log("Max Payne 2 Native: images %s, game %s, data %s", config.imageDir.c_str(), config.gameRoot.c_str(), config.dataRoot.c_str());
+	log("Max Payne 2 Native: game %s, data %s", config.gameRoot.c_str(), config.dataRoot.c_str());
 	if (!guest::init()) fatal("cannot reserve the 4 GiB guest window");
 	heapInit();
 	imports::dataAlloc = [](uint32_t n) { return gmalloc(n); };
 	std::string err;
-	if (!loader::load(config.imageDir, err)) fatal("loader: %s", err.c_str());
+	if (!loader::load(err)) fatal("loader: %s", err.c_str());
 
 	if (getenv("MP2_MISSING"))
 	{

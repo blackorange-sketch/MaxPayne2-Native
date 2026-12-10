@@ -144,6 +144,12 @@ def main():
     with open(os.path.join(out, "layout.txt"), "w") as f:
         for m, b, s, ep in layout:
             f.write("%s %08x %08x %08x\n" % (m, b, s, ep))
+    # the same layout compiled into the runtime (copied next to the generated code): on the phone the loader reads the
+    # user's own, original files and relocates them to these addresses; the timestamp checks it is the same build
+    with open(os.path.join(out, "layout.inc"), "w") as f:
+        for m, b, s, ep in layout:
+            pe = pes[m]
+            f.write('{"%s", 0x%08xu, 0x%08xu, 0x%08xu, 0x%08xu},\n' % (m, b, s, ep, pe.FILE_HEADER.TimeDateStamp))
 
     for m, b, s, ep in layout:
         print("%-28s %08x-%08x entry %08x" % (m, b, b + s, ep))

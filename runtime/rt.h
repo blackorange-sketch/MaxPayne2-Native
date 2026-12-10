@@ -22,7 +22,6 @@ struct Config
 {
 	std::string gameRoot = "/sdcard/MaxPayne2";   // host directory holding the game (what the guest sees as C:\Max Payne 2)
 	std::string dataRoot = "/tmp/mp2-data";       // writable area for everything else (saves, settings, logs)
-	std::string imageDir;                         // the modules rebased by tools/prelink.py, with layout.txt
 	std::string logFile;
 	bool lenient = false;                         // unimplemented imports return 0 and are logged (bring-up), else fatal
 };

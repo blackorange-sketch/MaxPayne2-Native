@@ -293,6 +293,24 @@ int main(int argc, char** argv)
 			{ addFunc(v); st["imm_code_seed3"]++; again = true; }
 		if (again) drain();
 	}
+	// Prologue sweep: right after a decoded jmp/ret, at any alignment, bytes no instruction covers that start like an
+	// MSVC function (push ebp; mov ebp, esp / push -1; push handler / mov eax, FuncInfo; call __EH_prolog). MFC keeps
+	// runs of small stubs that are only reached through pointers computed at run time.
+	for (bool again = true; again;)
+	{
+		again = false;
+		std::vector<uint32_t> ends;
+		for (auto& [a, n] : insnSize) ends.push_back(a + n);
+		for (uint32_t v : ends)
+		{
+			if (funcs.count(v) || seenInsn.count(v) || covered(v) || !isCode(v) || !afterJump(v)) continue;
+			uint8_t b[6] = {};
+			if (!readVA(v, b, 6)) continue;
+			bool prologue = (b[0] == 0x55 && b[1] == 0x8b && b[2] == 0xec) || (b[0] == 0x6a && b[1] == 0xff && b[2] == 0x68) || (b[0] == 0xb8 && b[5] == 0xe8);
+			if (prologue) { addFunc(v); st["prologue_seed"]++; again = true; }
+		}
+		if (again) drain();
+	}
 	// Gap fill: a 16-byte aligned address that no decoded instruction covers and that follows padding, a ret or an
 	// indirect `jmp reg` is the start of a function that is only reached through a pointer (e.g. a virtual method).
 	for (bool again = true; again;)
@@ -305,7 +323,10 @@ int main(int argc, char** argv)
 			{
 				uint8_t b1 = 0, b2 = 0;
 				if (funcs.count(v) || seenInsn.count(v) || !readVA(v - 1, &b1, 1) || !readVA(v - 2, &b2, 1)) continue;
-				bool afterPad = b1 == 0xcc || b1 == 0xc3 || b1 == 0x90 || (b2 == 0xff && (b1 & 0xf8) == 0xe0) || (b2 == 0xc2) ;
+				uint8_t b3 = 0;
+				readVA(v - 3, &b3, 1);
+				bool afterPad = b1 == 0xcc || b1 == 0xc3 || b1 == 0x90 || (b2 == 0xff && (b1 & 0xf8) == 0xe0) || (b2 == 0xc2) ||
+					(b3 == 0xc2 && seenInsn.count(v - 3));   // right after a decoded `ret n`
 				if (afterPad && (b1 == 0xc3 || !seenInsn.count(v - 1))) { addFunc(v); st["gap_seed"]++; again = true; }
 			}
 		}

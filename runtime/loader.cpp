@@ -75,7 +75,12 @@ bool mapModule(const std::string& path, Module& m, std::string& err)
 	if (rd32(pe) != 0x4550 || rd16(pe + 4) != 0x14c) { err = path + ": not x86 PE"; return false; }
 	uint16_t nsec = rd16(pe + 6), optSize = rd16(pe + 20);
 	size_t opt = pe + 24;
-	if (rd32(opt + 28) != m.base) { err = path + ": base differs from layout.txt (run prelink.py again)"; return false; }
+	uint32_t fileBase = rd32(opt + 28);
+	if (m.stamp && rd32(pe + 8) != m.stamp)
+	{
+		err = path + ": a different build of this file than the port was made from (" + m.name + ")";
+		return false;
+	}
 	uint32_t hdr = rd32(opt + 60);
 	if (!guest::commit(m.base, align(m.size, 0x1000))) { err = "commit " + m.name; return false; }
 	memcpy(guest::host(m.base), file.data(), std::min<size_t>(hdr, file.size()));
@@ -86,6 +91,26 @@ bool mapModule(const std::string& path, Module& m, std::string& err)
 		if (raw + std::min(rsize, vsize ? vsize : rsize) > file.size()) { err = m.name + ": section outside the file"; return false; }
 		memcpy(guest::host(m.base + va), &file[raw], std::min(rsize, vsize ? vsize : rsize));
 		if (fl & 0x20000000) rt::imageSections.push_back({m.base + va, std::max(vsize, rsize)});
+	}
+	// relocate to the layout's address (the original DLLs all ask for 0x10000000)
+	if (fileBase != m.base)
+	{
+		uint32_t relRva = rd32(opt + 96 + 5 * 8), relSize = rd32(opt + 96 + 5 * 8 + 4);
+		if (!relRva) { err = m.name + ": cannot be moved (no relocations)"; return false; }
+		uint32_t delta = m.base - fileBase;
+		for (uint32_t b = m.base + relRva; b < m.base + relRva + relSize;)
+		{
+			uint32_t page = guest::load<uint32_t>(b), size = guest::load<uint32_t>(b + 4);
+			if (size < 8) break;
+			for (uint32_t k = 8; k < size; k += 2)
+			{
+				uint16_t e = guest::load<uint16_t>(b + k);
+				if ((e >> 12) == 3) { uint32_t a = m.base + page + (e & 0xfff); guest::store<uint32_t>(a, guest::load<uint32_t>(a) + delta); }
+				else if ((e >> 12) != 0) { err = m.name + ": unexpected relocation type"; return false; }
+			}
+			b += size;
+		}
+		guest::store<uint32_t>(m.base + pe + 24 + 28, m.base);   // ImageBase in the mapped header
 	}
 	m.impRva = rd32(opt + 96 + 8);
 	// exports
@@ -167,22 +192,38 @@ Module* byAddress(uint32_t a)
 }
 std::vector<Module>& all() { return mods; }
 
-bool load(const std::string& dir, std::string& err)
+// the layout the code was generated for (tools/prelink.py -> layout.inc next to the generated code)
+struct LayoutEntry { const char* name; uint32_t base, size, entry, stamp; };
+static const LayoutEntry kLayout[] = {
+#include "layout.inc"
+};
+
+// a module's file in the game folder: the root, or e2driver\ where some releases keep the render driver
+static std::string moduleFile(const std::string& name)
 {
-	FILE* lf = fopen((dir + "/layout.txt").c_str(), "r");
-	if (!lf) { err = "no layout.txt in " + dir; return false; }
-	char name[256];
-	unsigned base, size, entry;
-	while (fscanf(lf, "%255s %x %x %x", name, &base, &size, &entry) == 4)
+	for (const char* sub : {"", "e2driver\\"})
+	{
+		std::string p = rt::hostPath("C:\\Max Payne 2\\" + std::string(sub) + name);
+		if (FILE* f = fopen(p.c_str(), "rb")) { fclose(f); return p; }
+	}
+	return "";
+}
+
+bool load(std::string& err)
+{
+	for (const auto& e : kLayout)
 	{
 		Module m;
-		m.name = name; m.base = base; m.size = size; m.entry = entry;
+		m.name = e.name; m.base = e.base; m.size = e.size; m.entry = e.entry; m.stamp = e.stamp;
 		mods.push_back(m);
 	}
-	fclose(lf);
 	mods.reserve(mods.size());   // Module* in deps stay valid: no more push_back after this
 	for (auto& m : mods)
-		if (!mapModule(dir + "/" + m.name, m, err)) return false;
+	{
+		std::string p = moduleFile(m.name);
+		if (p.empty()) { err = m.name + " is not in the game folder " + rt::config.gameRoot; return false; }
+		if (!mapModule(p, m, err)) return false;
+	}
 	size_t host = 0, inner = 0;
 	for (auto& m : mods) bindImports(m, host, inner);
 	Module* exe = find("MaxPayne2.exe");
@@ -270,7 +311,7 @@ static void loadLibrary(CPU* c, const std::string& n)
 	// language DLLs (MFC71LOC, MFC71RUS...), optional tools - is not there
 	static const std::set<std::string> system = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "ole32.dll",
 		"oleaut32.dll", "shlwapi.dll", "winmm.dll", "comctl32.dll", "comdlg32.dll", "imm32.dll", "version.dll", "dinput.dll", "dinput8.dll",
-		"dsound.dll", "ddraw.dll", "uxtheme.dll", "ntdll.dll", "wsock32.dll", "ws2_32.dll"};
+		"dsound.dll", "ddraw.dll", "uxtheme.dll", "d3d9.dll", "ntdll.dll", "wsock32.dll", "ws2_32.dll"};
 	std::string key = l.find('.') == std::string::npos ? l + ".dll" : l;
 	if (!system.count(key)) { log("LoadLibrary(%s): not available", n.c_str()); setLastError(126); SET(0); return; }
 	uint32_t h = loader::fakeHandle(n);

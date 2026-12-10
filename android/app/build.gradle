@@ -1,0 +1,42 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'org.mp2native'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'org.mp2native'
+        minSdk 29
+        targetSdk 34
+        versionCode((project.findProperty('versionCode') ?: '1') as Integer)
+        versionName(project.findProperty('versionName') ?: 'dev')
+        ndk { abiFilters 'arm64-v8a' }
+        buildConfigField "String", "BUILD_ID", "\"${project.findProperty('buildId') ?: 'local'}\""
+        externalNativeBuild {
+            cmake {
+                arguments "-DCMAKE_BUILD_TYPE=Release", "-DLIFTED_DIR=" + (project.findProperty('liftedDir') ?: ''),
+                          *(project.hasProperty('useCcache') ? ["-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DCMAKE_C_COMPILER_LAUNCHER=ccache"] : [])
+                cppFlags '-std=c++17'
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake { path 'src/main/cpp/CMakeLists.txt' }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    signingConfigs {
+        // fixed test key, so every CI build installs over the previous one
+        main {
+            storeFile file('mp2native.keystore')
+            storePassword 'mp2native'
+            keyAlias 'mp2native'
+            keyPassword 'mp2native'
+        }
+    }
+    buildTypes {
+        debug { debuggable true; signingConfig signingConfigs.main }
+    }
+}

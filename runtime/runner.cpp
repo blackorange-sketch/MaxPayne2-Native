@@ -1,5 +1,5 @@
 // PC runner (Linux, for bring-up): runs the lifted game against the runtime without a phone.
-//   mp2run <prelinked image dir> [game dir] [data dir]
+//   mp2run <game dir> [data dir]
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,10 +12,9 @@
 
 int main(int argc, char** argv)
 {
-	if (argc < 2) { fprintf(stderr, "usage: mp2run <image dir> [game dir] [data dir]\n"); return 2; }
-	rt::config.imageDir = argv[1];
-	rt::config.gameRoot = argc > 2 ? argv[2] : argv[1];
-	if (argc > 3) rt::config.dataRoot = argv[3];
+	if (argc < 2) { fprintf(stderr, "usage: mp2run <game dir> [data dir]\n"); return 2; }
+	rt::config.gameRoot = argv[1];
+	if (argc > 2) rt::config.dataRoot = argv[2];
 	if (const char* lf = getenv("MP2_LOG")) rt::config.logFile = lf;
 	if (const char* w = getenv("MP2_WATCHDOG"))
 	{

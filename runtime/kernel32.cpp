@@ -908,7 +908,18 @@ IMP_STD(K, lstrcpyW, 2)
 	for (;; i++) { uint16_t ch = guest::load<uint16_t>(sp + 2 * i); guest::store<uint16_t>(d + 2 * i, ch); if (!ch) break; }
 	SET(d);
 }
-IMP_STD(K, ExitProcess, 1) { log("ExitProcess(%u)", ARG(0)); traceDump(); fflush(nullptr); _exit((int)ARG(0)); }
+IMP_STD(K, ExitProcess, 1)
+{
+	log("ExitProcess(%u)", ARG(0));
+	// the game writes its error report there before quitting (shown on PC with Notepad): into the log
+	if (FILE* f = fopen(hostPath("C:\\Temp\\MaxPayneErrors.txt").c_str(), "r"))
+	{
+		char line[512];
+		while (fgets(line, sizeof line, f)) { size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0; log("MaxPayneErrors.txt: %s", line); }
+		fclose(f);
+	}
+	traceDump(); fflush(nullptr); _exit((int)ARG(0));
+}
 IMP_STD(K, TerminateProcess, 2) { log("TerminateProcess(%u)", ARG(1)); traceDump(); fflush(nullptr); _exit((int)ARG(1)); }
 IMP_STD(K, AllocConsole, 0) { SET(1); }
 IMP_STD(K, SetConsoleTitleA, 1) { SET(1); }

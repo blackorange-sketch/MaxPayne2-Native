@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- original placeholder icon: a bullet trail (no game artwork) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#E8E8E8" android:pathData="M30,58 L66,50 L66,58 Z"/>
+    <path android:fillColor="#C9A227" android:pathData="M66,48 L74,48 Q80,54 74,60 L66,60 Z"/>
+    <path android:fillColor="#9A9A9A" android:pathData="M22,57 L40,54 L40,57 Z"/>
+</vector>

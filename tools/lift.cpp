@@ -1432,10 +1432,10 @@ static void noteStats(uint32_t entry, const std::map<uint32_t, Ins>& code)
 	if (f) { fprintf(f, "%08x %u %u %u\n", entry, n, x87, sse); fflush(f); }
 }
 
-static void decodeFn(Reader& r, uint32_t entry, const Options& opt, std::map<uint32_t, Ins>& code)
+static void decodeFn(Reader& r, uint32_t entry, const Options& opt, std::map<uint32_t, Ins>& code, const std::vector<uint32_t>* roots = nullptr)
 {
 	gReader = &r;
-	std::vector<uint32_t> work{entry};
+	std::vector<uint32_t> work = roots ? *roots : std::vector<uint32_t>{entry};
 	cs_insn* insn = cs_malloc(cs);
 	auto isEntryOther = [&](uint32_t t) { return t != entry && opt.funcEntries && opt.funcEntries->count(t); };
 
@@ -1988,10 +1988,82 @@ RegSums analyzeRegs(Reader& r, const Options& opt)
 	return sum;
 }
 
+// ---- C++ exceptions (MSVC 7.x): a function with an EH frame names its handler thunk (`mov eax, FuncInfo; jmp
+// __CxxFrameHandler`) as an immediate (`push handler` or `mov eax, handler; call __EH_prolog`). Its catch blocks are
+// funclets that return the address to continue at (`mov eax, cont; ret`). The runtime throws GuestResume{ebp, esp,
+// cont} after running a catch block; the function whose frame it is resumes at cont (runtime/eh.cpp).
+static uint32_t rd32(Reader& r, uint32_t a) { uint32_t v = 0; r.read(a, (uint8_t*)&v, 4); return v; }
+static uint32_t funcInfoOfThunk(Reader& r, uint32_t h)
+{
+	uint8_t b[11] = {};
+	if (!r.isCode(h) || !r.read(h, b, 11) || b[0] != 0xb8) return 0;
+	if (b[5] != 0xe9 && !(b[5] == 0xff && b[6] == 0x25)) return 0;
+	uint32_t fi;
+	memcpy(&fi, b + 1, 4);
+	uint32_t magic = rd32(r, fi);
+	return magic >= 0x19930520u && magic <= 0x19930522u ? fi : 0;
+}
+// continuation addresses of the catch funclets: `mov eax, imm32` reaching a `ret`, following jumps
+static void funcletConts(Reader& r, uint32_t start, std::set<uint32_t>& out)
+{
+	cs_insn* insn = cs_malloc(cs);
+	std::vector<std::pair<uint32_t, uint32_t>> work{{start, 0}};
+	std::set<uint32_t> seen;
+	while (!work.empty() && seen.size() < 400)
+	{
+		auto [pc, eaxImm] = work.back();
+		work.pop_back();
+		for (int n = 0; n < 200 && r.isCode(pc) && seen.insert(pc).second; n++)
+		{
+			uint8_t buf[16] = {};
+			size_t avail = 0;
+			for (; avail < 15 && r.read(pc + avail, buf + avail, 1); avail++) {}
+			const uint8_t* q = buf; size_t sz = avail; uint64_t a = pc;
+			if (!cs_disasm_iter(cs, &q, &sz, &a, insn)) break;
+			const cs_x86& x = insn->detail->x86;
+			if (insn->id == X86_INS_MOV && x.op_count == 2 && x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_EAX && x.operands[1].type == X86_OP_IMM)
+				eaxImm = (uint32_t)x.operands[1].imm;
+			if (insn->id == X86_INS_RET) { if (eaxImm && r.isCode(eaxImm)) out.insert(eaxImm); break; }
+			if (insn->id == X86_INS_JMP) { if (x.operands[0].type == X86_OP_IMM) { pc = (uint32_t)x.operands[0].imm; continue; } break; }
+			if (isJcc(insn->id) && x.operands[0].type == X86_OP_IMM) work.push_back({(uint32_t)x.operands[0].imm, eaxImm});
+			pc += insn->size;
+		}
+	}
+	cs_free(insn, 1);
+}
+static std::vector<uint32_t> ehContinuations(Reader& r, const std::map<uint32_t, Ins>& code)
+{
+	std::set<uint32_t> fis, conts;
+	for (auto& [va, i] : code)
+		for (int k = 0; k < i.x.op_count; k++)
+			if (i.x.operands[k].type == X86_OP_IMM && (i.id == X86_INS_PUSH || i.id == X86_INS_MOV))
+				if (uint32_t fi = funcInfoOfThunk(r, (uint32_t)i.x.operands[k].imm)) fis.insert(fi);
+	for (uint32_t fi : fis)
+	{
+		uint32_t nTry = rd32(r, fi + 12), tryMap = rd32(r, fi + 16);
+		for (uint32_t t = 0; t < nTry && t < 256; t++)
+		{
+			uint32_t e = tryMap + 20 * t, nCatch = rd32(r, e + 12), hs = rd32(r, e + 16);
+			for (uint32_t h = 0; h < nCatch && h < 64; h++)
+				if (uint32_t fn = rd32(r, hs + 16 * h + 12)) funcletConts(r, fn, conts);
+		}
+	}
+	return std::vector<uint32_t>(conts.begin(), conts.end());
+}
+
 Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 {
 	std::map<uint32_t, Ins> code;
 	decodeFn(r, entry, opt, code);
+	// catch continuations: part of this function even when only the runtime jumps there
+	std::vector<uint32_t> ehConts = ehContinuations(r, code);
+	if (!ehConts.empty())
+	{
+		std::vector<uint32_t> roots;
+		for (uint32_t a : ehConts) if (!code.count(a)) roots.push_back(a);
+		if (!roots.empty()) decodeFn(r, entry, opt, code, &roots);
+		ehConts.erase(std::remove_if(ehConts.begin(), ehConts.end(), [&](uint32_t a) { return !code.count(a); }), ehConts.end());
+	}
 
 	// ---- register liveness, for the hand-over at direct calls: after a call only the registers that are read later
 	// and that the callee may change (W) are taken back; and those (with the callee's R) are handed over before it,
@@ -2078,6 +2150,7 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 	std::set<uint32_t> labels;
 	for (auto& [va, i] : code)
 		for (uint32_t s : i.succ) labels.insert(s);
+	for (uint32_t a : ehConts) labels.insert(a);
 
 	noteStats(entry, code);
 	Result res;
@@ -2139,6 +2212,17 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 		for (size_t k = 0; k < g.sj.size(); k++)
 			post += fmt("\tif (sj_esp[%zu] == ex.esp && ex.eip == 0x%08xu) { ebp = G32(ex.buf); ebx = G32(ex.buf + 4); edi = G32(ex.buf + 8); esi = G32(ex.buf + 12); esp = ex.esp; eax = ex.val; sj_resume = %zu; continue; }\n", k, g.sj[k], k + 1);
 		post += "\tthrow;\n\t}\n\t}\n";
+		body = pre + body + post;
+	}
+	if (!ehConts.empty())
+	{
+		// resume after a catch block of this frame (the runtime ran it and throws GuestResume): esp/ebp from the frame
+		std::string pre = "\tint eh_resume = 0;\n\tfor (;;) {\n\ttry {\n\tswitch (eh_resume) {\n";
+		for (size_t k = 0; k < ehConts.size(); k++) pre += fmt("\tcase %zu: goto L_%08x;\n", k + 1, ehConts[k]);
+		pre += "\tdefault: break; }\n";
+		std::string post = "\treturn;\n\t} catch (GuestResume& ex) {\n\tif (ex.ebp != ebp) throw;\n\tswitch (ex.eip) {\n";
+		for (size_t k = 0; k < ehConts.size(); k++) post += fmt("\tcase 0x%08xu: eh_resume = %zu; break;\n", ehConts[k], k + 1);
+		post += "\tdefault: throw; }\n\tesp = ex.esp; eax = ex.eip;\n\t}\n\t}\n";
 		body = pre + body + post;
 	}
 	res.code = head + body + "}\n";

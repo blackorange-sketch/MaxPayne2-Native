@@ -1,13 +1,16 @@
 name: Lift
 
-# Stage 1 of the port: lay the game's modules out (prelink), find their functions (analyze), lift them all to C
-# (lift_pe) and report coverage and the Win32 imports the runtime still has to implement. The APK build joins this
-# workflow once the runtime can start MaxPayne2.exe.
+# Lay the game's modules out (prelink), find their functions (analyze), lift them all to C (lift_pe), run the game on
+# the Linux runner (PC run) and build the bring-up APK, published as the 'nightly' pre-release. The report (coverage,
+# Win32 imports, end of the PC run's log) is on the run's summary page.
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['tools/**', 'runtime/**', '.github/workflows/lift.yml']
+    paths: ['tools/**', 'runtime/**', 'android/**', '.github/workflows/lift.yml']
+
+permissions:
+  contents: write
 
 concurrency:
   group: lift-${{ github.ref }}
@@ -58,13 +61,14 @@ jobs:
           g++ -O2 -std=c++17 -Icapstone/include tools/lift.cpp tools/lift_pe.cpp capstone/b/libcapstone.a -o lift_pe
           mkdir -p lifted
           ./lift_pe an/funcs.txt --emit-dir lifted 64 $(awk '{print "pl/"$1}' pl/layout.txt) | tee lift-stats.txt
+          cp pl/layout.inc lifted/   # module addresses for the runtime's loader
           python3 tools/host_imports.py pl an runtime > host-imports.txt
           head -1 host-imports.txt
 
       # The generated C must build: a quick check on two of the 64 parts (the APK build compiles all of them)
       - name: Compile check
         run: |
-          for i in 0 1; do g++ -std=c++17 -O1 -w -c -Iruntime -Ilifted lifted/lifted_$i.cpp -o /tmp/l$i.o; done
+          for i in 0 1; do g++ -std=c++17 -O1 -w -c -Iruntime -Ilifted lifted/lifted_$i.cpp -o /tmp/l$i.o; done   # (the PC run below builds all)
           g++ -std=c++17 -O0 -w -c -Iruntime -Ilifted lifted/lifted_table.cpp -o /tmp/lt.o
           echo "generated code compiles"
 
@@ -75,9 +79,40 @@ jobs:
           cmake -S runtime -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIFTED_DIR=$PWD/lifted > pc-build.log 2>&1
           ninja -C build mp2run >> pc-build.log 2>&1 || { grep -E 'error|FAILED|undefined' pc-build.log | head -30 > pc-run.log; tail -20 pc-build.log >> pc-run.log; cat pc-run.log; exit 1; }
           mkdir -p data
-          MP2_WATCHDOG=120 timeout 150 ./build/mp2run pl game data > pc-run.log 2>&1 || true
+          MP2_WATCHDOG=120 timeout 150 ./build/mp2run game data > pc-run.log 2>&1 || true
           grep -v '^-- thread' pc-run.log | tail -40
           grep '^-- thread' pc-run.log | head -1 | tr ' ' '\n' | tail -30 | tr '\n' ' ' > pc-run-ring.txt || true
+
+      # The bring-up APK (arm64): the launcher with the runtime's log; no game files or generated code are inside
+      # beyond the compiled program, which needs the user's own game folder to run
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Accept Android licences
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Build APK
+        working-directory: android
+        run: |
+          gradle assembleDebug -PbuildId=${{ github.sha }} -PversionName=nightly -PversionCode=${{ github.run_number }} -PliftedDir=${{ github.workspace }}/lifted --no-daemon -q
+          cp app/build/outputs/apk/debug/app-debug.apk ../mp2-native.apk
+          ls -la ../mp2-native.apk
+      - name: Publish nightly
+        if: github.ref == 'refs/heads/main'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          git tag -f nightly "$GITHUB_SHA" && git push -f origin refs/tags/nightly
+          {
+            echo "**Bring-up build** of \`${GITHUB_SHA::7}\` ($(date -u +%F\ %H:%M) UTC): no picture yet, the launcher shows how far the game gets."
+            echo
+            echo "Android 10+, arm64. Needs your own Max Payne 2 (1.01) folder. \`mp2-native.apk\`, $(stat -c %s mp2-native.apk) bytes, SHA-256 \`$(sha256sum mp2-native.apk | cut -d' ' -f1)\`"
+            echo
+            echo "### Recent changes"
+            git log --no-merges --pretty='- %s' -n 15
+          } > notes.md
+          gh release view nightly >/dev/null 2>&1 || gh release create nightly --title "Nightly build" --notes "Nightly" --prerelease --target "$GITHUB_SHA"
+          gh release upload nightly mp2-native.apk --clobber
+          gh release edit nightly --notes-file notes.md --prerelease
 
       # The report on the run's page (readable on a phone without downloading the artifact)
       - name: Summary
