@@ -17,7 +17,7 @@ jobs:
   lift:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The user's own game files live in the PRIVATE repo blackorange-sketch/mp2-private (folder game/), read with the
       # GAME_REPO_TOKEN secret. They are used only inside this job; neither they nor the generated code are published.
