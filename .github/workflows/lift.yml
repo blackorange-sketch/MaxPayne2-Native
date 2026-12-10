@@ -1,0 +1,79 @@
+name: Lift
+
+# Stage 1 of the port: lay the game's modules out (prelink), find their functions (analyze), lift them all to C
+# (lift_pe) and report coverage and the Win32 imports the runtime still has to implement. The APK build joins this
+# workflow once the runtime can start MaxPayne2.exe.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/**', 'runtime/**', '.github/workflows/lift.yml']
+
+concurrency:
+  group: lift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The user's own game files live in the PRIVATE repo blackorange-sketch/mp2-private (folder game/), read with the
+      # GAME_REPO_TOKEN secret. They are used only inside this job; neither they nor the generated code are published.
+      - name: Fetch game files
+        env: { TOKEN: '${{ secrets.GAME_REPO_TOKEN }}' }
+        run: |
+          [ -n "$TOKEN" ] || { echo "::error::secret GAME_REPO_TOKEN is not set (a token that can read blackorange-sketch/mp2-private)"; exit 1; }
+          git clone -q --depth 1 "https://x-access-token:${TOKEN}@github.com/blackorange-sketch/mp2-private" priv
+          (cd priv/game && sha256sum -c SHA256SUMS --quiet) && mv priv/game game && rm -rf priv
+
+      - name: Build Capstone
+        run: |
+          git clone -q https://github.com/capstone-engine/capstone
+          git -C capstone checkout -q 04fd70b5456c20fc27d1f2b62d6ed0820fc6b081
+          for i in 1 2 3 4 5; do sudo apt-get install -y ninja-build >/dev/null && break; sleep 15; sudo apt-get update >/dev/null || true; done
+          cmake -S capstone -B capstone/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_X86_SUPPORT=ON -DCAPSTONE_BUILD_SHARED_LIBS=OFF -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_CSTEST=OFF -DCAPSTONE_BUILD_LEGACY_TESTS=OFF >/dev/null
+          ninja -C capstone/b >/dev/null
+
+      - name: Prelink
+        run: |
+          pip install --quiet pefile==2024.8.26 || pip install --quiet --break-system-packages pefile==2024.8.26
+          python3 tools/prelink.py game pl | tee prelink.txt
+
+      - name: Analyze
+        run: |
+          g++ -O2 -std=c++17 -Icapstone/include tools/analyze.cpp capstone/b/libcapstone.a -o analyze
+          mkdir -p an
+          while read m base size entry; do
+            ./analyze "pl/$m" "an/$m" "pl/$m.seeds.txt" > "an/$m.log"
+            printf '%-28s %s\n' "$m" "$(grep '^functions' "an/$m.log")"
+          done < pl/layout.txt | tee analyze.txt
+          cat an/*.functions.txt | sort -u > an/funcs.txt
+          wc -l < an/funcs.txt
+
+      - name: Lift
+        run: |
+          g++ -O2 -std=c++17 -Icapstone/include tools/lift.cpp tools/lift_pe.cpp capstone/b/libcapstone.a -o lift_pe
+          mkdir -p lifted
+          ./lift_pe an/funcs.txt --emit-dir lifted 64 $(awk '{print "pl/"$1}' pl/layout.txt) | tee lift-stats.txt
+          python3 tools/host_imports.py pl an runtime > host-imports.txt
+          head -1 host-imports.txt
+
+      # The generated C must build: a quick check on two of the 64 parts (the APK build compiles all of them)
+      - name: Compile check
+        run: |
+          for i in 0 1; do g++ -std=c++17 -O1 -w -c -Iruntime -Ilifted lifted/lifted_$i.cpp -o /tmp/l$i.o; done
+          g++ -std=c++17 -O0 -w -c -Iruntime -Ilifted lifted/lifted_table.cpp -o /tmp/lt.o
+          echo "generated code compiles"
+
+      # Only statistics (counts, mnemonics, import names) leave the job, no game code.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lift-report
+          path: |
+            prelink.txt
+            analyze.txt
+            lift-stats.txt
+            host-imports.txt
+          retention-days: 30

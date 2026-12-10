@@ -1,0 +1,11 @@
+*.exe
+*.dll
+game/
+pl/
+an/
+lifted/
+capstone/
+build/
+out*
+runtime/build_id.h
+__pycache__/
