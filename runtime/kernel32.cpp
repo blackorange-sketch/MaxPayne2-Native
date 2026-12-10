@@ -719,7 +719,7 @@ static void openFile(CPU* c, const std::string& winPath, uint32_t access, uint32
 	setLastError(disp == 4 && fd >= 0 && st.st_size > 0 ? 183 : 0);
 	{
 		static int opened = 0;
-		if (opened++ < 300) log("open ok: '%s' -> %s%s acc=%08x disp=%u fd=%d", winPath.c_str(), hp.c_str(), isDir ? " (dir)" : "", access, disp, fd);
+		if (verbose() && opened++ < 300) log("open ok: '%s' -> %s%s acc=%08x disp=%u fd=%d", winPath.c_str(), hp.c_str(), isDir ? " (dir)" : "", access, disp, fd);
 	}
 	auto* f = new FileObj{fd, hp, isDir};
 	SET(newHandle(f, KFile));
