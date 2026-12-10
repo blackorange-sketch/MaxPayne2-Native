@@ -44,7 +44,7 @@ void spawnHostThread(std::function<void()> fn, size_t stackBytes)
 		fatal("cannot create a host thread");
 	pthread_attr_destroy(&attr);
 }
-void audioPause(bool) {}   // no audio output yet
+
 
 int launch()
 {
