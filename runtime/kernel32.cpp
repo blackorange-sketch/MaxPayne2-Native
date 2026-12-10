@@ -629,8 +629,8 @@ IMP_STD(K, GetLogicalDrives, 0) { SET(1 << 2); }
 IMP_STD(K, GetWindowsDirectoryW, 2) { SET(putWStr(ARG(0), u"C:\\Windows")); }
 IMP_STD(K, GetTempPathA, 2) { SET(putStr(ARG(1), "C:\\Temp\\")); }
 IMP_STD(K, GetTempFileNameA, 4) { static int n; SET(putStr(ARG(3), gstr(ARG(0)) + "\\tmp" + std::to_string(++n) + ".tmp")); }
-IMP_STD(K, GetCurrentDirectoryA, 2) { SET(putStr(ARG(1), "C:\\Max Payne 2")); }
-IMP_STD(K, SetCurrentDirectoryW, 1) { SET(1); }
+IMP_STD(K, GetCurrentDirectoryA, 2) { std::string d = currentDir(); if (d.size() + 1 > ARG(0)) { SET(d.size() + 1); return; } SET(putStr(ARG(1), d)); }
+IMP_STD(K, SetCurrentDirectoryW, 1) { bool ok = setCurrentDir(utf16to8(gwstr(ARG(0)))); if (!ok) setLastError(3); SET(ok); }
 IMP_STD(K, GetLocaleInfoA, 4) { SET(putStr(ARG(2), "1") + 1); }
 IMP_STD(K, GetLocaleInfoW, 4) { SET(putWStr(ARG(2), u"1") + 1); }
 IMP_STD(K, GetACP, 0) { SET(1251); }

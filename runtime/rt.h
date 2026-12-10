@@ -74,6 +74,9 @@ uint32_t callGuestRet(CPU* c, uint32_t fn, std::initializer_list<uint32_t> args,
 
 // ---- paths
 std::string hostPath(const std::string& winPath);   // case-insensitive resolve under gameRoot / dataRoot
+std::string fullWinPath(const std::string& winPath); // relative to the current directory, . and .. folded
+std::string currentDir();
+bool setCurrentDir(const std::string& winPath);   // false when the folder does not exist
 
 // ---- handles
 uint32_t newHandle(void* obj, int kind);

@@ -275,8 +275,14 @@ IMP_STD(K, SetFileAttributesA, 2) { SET(1); }
 IMP_STD(K, SetFileAttributesW, 2) { SET(1); }
 IMP_STD(K, CreateDirectoryA, 2) { SET(mkdir(hostPath(gstr(ARG(0))).c_str(), 0777) == 0); }
 IMP_STD(K, MoveFileA, 2) { SET(rename(hostPath(gstr(ARG(0))).c_str(), hostPath(gstr(ARG(1))).c_str()) == 0); }
-IMP_STD(K, SetCurrentDirectoryA, 1) { log("SetCurrentDirectoryA(%s)", gstr(ARG(0)).c_str()); SET(1); }
-IMP_STD(K, GetCurrentDirectoryW, 2) { SET(putWStr(ARG(1), u"C:\\Max Payne 2")); }
+IMP_STD(K, SetCurrentDirectoryA, 1)
+{
+	bool ok = setCurrentDir(gstr(ARG(0)));
+	log("SetCurrentDirectoryA(%s)%s -> %s", gstr(ARG(0)).c_str(), ok ? "" : " failed", currentDir().c_str());
+	if (!ok) setLastError(3);   // ERROR_PATH_NOT_FOUND
+	SET(ok);
+}
+IMP_STD(K, GetCurrentDirectoryW, 2) { auto d = utf8to16(currentDir()); if (d.size() + 1 > ARG(0)) { SET(d.size() + 1); return; } SET(putWStr(ARG(1), d)); }
 IMP_STD(K, GetDriveTypeA, 1) { SET(3); }   // DRIVE_FIXED
 IMP_STD(K, GetDriveTypeW, 1) { SET(3); }
 IMP_STD(K, GetVolumeInformationA, 8)
@@ -289,12 +295,7 @@ IMP_STD(K, GetVolumeInformationA, 8)
 	SET(1);
 }
 // full path: relative names are under the working directory C:\Max Payne 2
-static std::string fullPath(const std::string& p)
-{
-	if (p.size() >= 2 && p[1] == ':') return p;
-	if (!p.empty() && (p[0] == '\\' || p[0] == '/')) return "C:" + p;
-	return "C:\\Max Payne 2\\" + p;
-}
+static std::string fullPath(const std::string& p) { return fullWinPath(p); }
 IMP_STD(K, GetFullPathNameA, 4)
 {
 	std::string f = fullPath(gstr(ARG(0)));

@@ -369,16 +369,54 @@ std::string resolveCI(const std::string& root, const std::string& rel)
 }
 
 const char* const kGameDir = "max payne 2";   // C:\Max Payne 2 = the game folder on the phone
-std::string hostPath(const std::string& win)
+// the guest's current directory (Windows path without a trailing backslash); the game changes it while it looks for
+// its render drivers (e.g. into e2driver\)
+static std::mutex cwdMu;
+static std::string cwd = "C:\\Max Payne 2";
+std::string fullWinPath(const std::string& win)
 {
 	std::string p = win;
+	std::replace(p.begin(), p.end(), '/', '\\');
+	std::string base;
+	{ std::lock_guard<std::mutex> l(cwdMu); base = cwd; }
+	if (p.size() >= 2 && p[1] == ':') {}
+	else if (!p.empty() && p[0] == '\\') p = base.substr(0, 2) + p;
+	else p = base + "\\" + p;
+	// fold . and ..
+	std::vector<std::string> parts;
+	size_t i = 3;
+	while (i <= p.size())
+	{
+		size_t j = p.find('\\', i);
+		if (j == std::string::npos) j = p.size();
+		std::string part = p.substr(i, j - i);
+		i = j + 1;
+		if (part.empty() || part == ".") continue;
+		if (part == "..") { if (!parts.empty()) parts.pop_back(); continue; }
+		parts.push_back(part);
+	}
+	std::string out = p.substr(0, 2);
+	for (auto& x : parts) out += "\\" + x;
+	return out.size() == 2 ? out + "\\" : out;
+}
+std::string currentDir() { std::lock_guard<std::mutex> l(cwdMu); return cwd; }
+bool setCurrentDir(const std::string& win)
+{
+	std::string f = fullWinPath(win);
+	struct stat st;
+	if (stat(hostPath(f).c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
+	while (f.size() > 3 && f.back() == '\\') f.pop_back();
+	std::lock_guard<std::mutex> l(cwdMu);
+	cwd = f;
+	return true;
+}
+std::string hostPath(const std::string& win)
+{
+	std::string p = fullWinPath(win);
 	std::replace(p.begin(), p.end(), '\\', '/');
-	bool absolute = (p.size() >= 2 && p[1] == ':') || (!p.empty() && p[0] == '/');
-	if (p.size() >= 2 && p[1] == ':') p = p.substr(2);
+	p = p.substr(2);   // drive letter (everything is on C:)
 	while (!p.empty() && p[0] == '/') p.erase(0, 1);
-	while (p.rfind("./", 0) == 0) p.erase(0, 2);
 	std::string g = kGameDir;
-	if (!absolute) p = g + "/" + p;   // relative paths resolve against the working directory (the game folder)
 	std::string lp = lowerStr(p);
 	if (lp == g || lp.rfind(g + "/", 0) == 0) return resolveCI(config.gameRoot, p.size() > g.size() + 1 ? p.substr(g.size() + 1) : "");
 	return resolveCI(config.dataRoot, p);   // everything else: the writable area
