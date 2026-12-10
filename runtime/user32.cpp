@@ -28,6 +28,12 @@ struct Wnd
 	bool visible = false, enabled = true, destroyed = false;
 	std::vector<uint8_t> extra;
 	std::map<std::string, uint32_t> props;
+	// standard controls (dialogs): list items, selection, check state, trackbar
+	std::vector<std::string> items;
+	std::vector<uint32_t> itemData;
+	int cur = -1, pos = 0, rmin = 0, rmax = 100;
+	uint32_t check = 0;
+	uint32_t dlgProc = 0, dlgResult = 0;   // dialog window
 };
 struct Msg { uint32_t hwnd, msg, w, l, time; };
 struct Queue { std::deque<Msg> q; bool quit = false; uint32_t quitCode = 0; std::condition_variable cv; };
@@ -742,30 +748,263 @@ static std::string dialogTexts(uint32_t t)
 	}
 	return out;
 }
+// ---- dialogs: real windows with their controls (from the template), but not shown. Dialogs the game opens on its
+// way to the 3D view (the start-up dialog with Play / Advanced / Quit) are answered with their default button: the
+// dialog code runs as on Windows (OnInitDialog fills its controls, OnOK reads them back and stores the settings).
+static uint32_t controlProcAddr();
+static uint32_t dialogProcAddr();
+static void registerDialogClasses()
+{
+	static bool done = false;
+	if (done) return;
+	done = true;
+	auto reg = [](const char* name, uint32_t proc, uint32_t extra) {
+		WndClass c;
+		c.name = name; c.proc = proc; c.wndExtra = extra;
+		registerClass(c);
+	};
+	reg("#32770", dialogProcAddr(), 32);
+	for (const char* n : {"button", "edit", "static", "listbox", "scrollbar", "combobox", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "systabcontrol32", "syslistview32", "richedit20a"})
+		reg(n, controlProcAddr(), 8);
+}
+static std::string atomClass(uint16_t a)
+{
+	switch (a) { case 0x80: return "button"; case 0x81: return "edit"; case 0x82: return "static"; case 0x83: return "listbox"; case 0x84: return "scrollbar"; case 0x85: return "combobox"; }
+	return "static";
+}
+// parses the template, creates the dialog window and its controls, sends WM_INITDIALOG; returns the dialog window
+static uint32_t createDialog(CPU* c, uint32_t inst, uint32_t t, uint32_t parent, uint32_t dlgProc, uint32_t param, uint32_t& defId)
+{
+	registerDialogClasses();
+	auto wstr = [&](uint32_t& p, uint16_t* ord) {
+		std::string s;
+		if (guest::load<uint16_t>(p) == 0xffff) { if (ord) *ord = guest::load<uint16_t>(p + 2); p += 4; return s; }
+		for (int n = 0; n < 512; n++) { uint16_t ch = guest::load<uint16_t>(p); p += 2; if (!ch) break; s += ch < 0x80 ? (char)ch : '?'; }
+		return s;
+	};
+	bool ex = guest::load<uint16_t>(t) == 1 && guest::load<uint16_t>(t + 2) == 0xffff;
+	uint32_t style = guest::load<uint32_t>(ex ? t + 12 : t);
+	uint16_t n = guest::load<uint16_t>(ex ? t + 16 : t + 8);
+	uint32_t p = ex ? t + 26 : t + 18;
+	wstr(p, nullptr); wstr(p, nullptr);
+	std::string caption = wstr(p, nullptr);
+	if (style & 0x40) { p += 2; if (ex) p += 4; wstr(p, nullptr); }
+	struct Item { std::string cls, text; uint32_t style, id; int x, y, w, h; };
+	std::vector<Item> items;
+	for (uint16_t i = 0; i < n; i++)
+	{
+		p = (p + 3) & ~3u;
+		Item it;
+		if (ex)
+		{
+			it.style = guest::load<uint32_t>(p + 8);
+			it.x = guest::load<int16_t>(p + 12); it.y = guest::load<int16_t>(p + 14); it.w = guest::load<int16_t>(p + 16); it.h = guest::load<int16_t>(p + 18);
+			it.id = guest::load<uint32_t>(p + 20);
+			p += 24;
+		}
+		else
+		{
+			it.style = guest::load<uint32_t>(p);
+			it.x = guest::load<int16_t>(p + 8); it.y = guest::load<int16_t>(p + 10); it.w = guest::load<int16_t>(p + 12); it.h = guest::load<int16_t>(p + 14);
+			it.id = guest::load<uint16_t>(p + 16);
+			p += 18;
+		}
+		uint16_t ord = 0;
+		it.cls = wstr(p, &ord);
+		if (it.cls.empty()) it.cls = atomClass(ord);
+		uint16_t tord = 0;
+		it.text = wstr(p, &tord);
+		uint16_t extra = guest::load<uint16_t>(p);
+		p += 2 + extra;
+		items.push_back(it);
+		uint32_t bs = it.style & 0xf;
+		if (lower(it.cls) == "button" && bs == 1 /*BS_DEFPUSHBUTTON*/) defId = it.id;
+	}
+	// the dialog window (not visible), then its controls
+	uint32_t saveEax = c->r[EAX];
+	createWindow(c, 0, "#32770", caption, style & ~0x10000000u, 0, 0, 640, 480, parent, 0, inst, param);
+	uint32_t dlg = c->r[EAX];
+	c->r[EAX] = saveEax;
+	if (!dlg) return 0;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		if (Wnd* d = wnd(dlg)) { d->dlgProc = dlgProc; if (d->extra.size() >= 8) memcpy(&d->extra[4], &dlgProc, 4); }
+	}
+	uint32_t first = 0;
+	for (auto& it : items)
+	{
+		createWindow(c, 0, it.cls, it.text, (it.style | 0x40000000u) & ~0x10000000u, it.x * 2, it.y * 2, it.w * 2, it.h * 2, dlg, it.id, inst, 0);
+		if (!first) first = c->r[EAX];
+		c->r[EAX] = saveEax;
+	}
+	send(dlg, 0x0110, first, param);   // WM_INITDIALOG
+	log("dialog '%s' (%zu controls) created: default button %u", caption.c_str(), items.size(), defId);
+	return dlg;
+}
 IMP_STD(U, CreateDialogIndirectParamA, 5)
 {
-	// not shown: log what it is and who asked (return addresses on the ebp chain)
-	std::string chain;
-	uint32_t bp = c->r[EBP];
-	char b[16];
-	snprintf(b, sizeof b, "%08x", guest::load<uint32_t>(c->r[ESP]));
-	chain += b;
-	for (int i = 0; i < 8 && bp > 0x10000 && bp < 0xf0000000u; i++) { snprintf(b, sizeof b, " %08x", guest::load<uint32_t>(bp + 4)); chain += b; bp = guest::load<uint32_t>(bp); }
-	log("CreateDialogIndirectParamA (not supported): %s; called from %s", ARG(1) ? dialogTexts(ARG(1)).c_str() : "?", chain.c_str());
+	uint32_t defId = 1;
+	uint32_t dlg = createDialog(c, ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), defId);
+	if (dlg)
+	{
+		// answer it: the default button (IDOK when the template names none)
+		uint32_t btn = 0;
+		{ std::lock_guard<std::recursive_mutex> g(mu); for (auto& [h, w] : wnds) if (!w.destroyed && w.parent == dlg && w.id == defId) btn = h; }
+		user32::post(dlg, 0x0111, defId & 0xffff, btn);   // WM_COMMAND, BN_CLICKED
+		log("dialog: pressing button %u", defId);
+	}
+	SET(dlg);
+}
+// window procedure of dialogs: the dialog procedure first (DWL_DLGPROC), then the defaults
+static void dialogProc(CPU* c)
+{
+	uint32_t h = ARG(0), msg = ARG(1), w = ARG(2), l = ARG(3);
+	uint32_t dp = 0;
+	{ std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(h)) dp = x->dlgProc; }
+	uint32_t r = dp ? callGuestRet(c, dp, {h, msg, w, l}, 16) : 0;
+	if (msg == 0x0110) { SET(r); return; }   // WM_INITDIALOG: its own result
+	if (r)
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* x = wnd(h);
+		uint32_t res = 0;
+		if (x && x->extra.size() >= 4) memcpy(&res, &x->extra[0], 4);   // DWL_MSGRESULT
+		SET(res);
+		return;
+	}
+	switch (msg)
+	{
+	case 0x0010: SET(0); return;                          // WM_CLOSE: the dialog procedure decides (IDCANCEL)
+	case 0x0081: SET(1); return;                          // WM_NCCREATE
+	case 0x000c: { std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(h)) x->text = l ? gstr(l) : ""; SET(1); return; }
+	}
 	SET(0);
 }
-IMP_STD(U, EndDialog, 2) { SET(1); }
+// window procedure of the standard controls: text, check state, list / combo items, trackbar position
+static void controlProc(CPU* c)
+{
+	uint32_t h = ARG(0), msg = ARG(1), w = ARG(2), l = ARG(3);
+	std::lock_guard<std::recursive_mutex> g(mu);
+	Wnd* x = wnd(h);
+	if (!x) { SET(0); return; }
+	auto addItem = [&](int at) -> uint32_t {
+		std::string str = l ? gstr(l) : "";
+		if (at < 0 || at > (int)x->items.size()) at = (int)x->items.size();
+		x->items.insert(x->items.begin() + at, str);
+		x->itemData.insert(x->itemData.begin() + at, 0);
+		return (uint32_t)at;
+	};
+	auto find = [&](int start, bool exact) -> uint32_t {
+		std::string want = l ? gstr(l) : "";
+		for (size_t k = 0; k < x->items.size(); k++)
+		{
+			size_t i = ((size_t)(start + 1) + k) % x->items.size();
+			const std::string& it = x->items[i];
+			if (exact ? strcasecmp(it.c_str(), want.c_str()) == 0 : strncasecmp(it.c_str(), want.c_str(), want.size()) == 0) return (uint32_t)i;
+		}
+		return 0xffffffffu;   // CB_ERR / LB_ERR
+	};
+	auto text = [&](int i, uint32_t out) -> uint32_t {
+		if (i < 0 || i >= (int)x->items.size()) return 0xffffffffu;
+		if (out) putStr(out, x->items[i]);
+		return (uint32_t)x->items[i].size();
+	};
+	switch (msg)
+	{
+	case 0x0081: SET(1); return;                                          // WM_NCCREATE
+	case 0x000c: x->text = l ? gstr(l) : ""; SET(1); return;              // WM_SETTEXT
+	case 0x000d: if (!w) { SET(0); return; } SET(putStr(l, x->text.substr(0, w - 1))); return;   // WM_GETTEXT
+	case 0x000e: SET(x->text.size()); return;
+	// buttons
+	case 0x00f0: SET(x->check); return;                                   // BM_GETCHECK
+	case 0x00f1: x->check = w; SET(0); return;                            // BM_SETCHECK
+	case 0x00f2: SET(x->check); return;                                   // BM_GETSTATE
+	// combo boxes
+	case 0x0143: SET(addItem(-1)); return;                                // CB_ADDSTRING
+	case 0x0144: if (w < x->items.size()) { x->items.erase(x->items.begin() + w); x->itemData.erase(x->itemData.begin() + w); } SET(x->items.size()); return;
+	case 0x0146: SET(x->items.size()); return;                            // CB_GETCOUNT
+	case 0x0147: SET((uint32_t)x->cur); return;                           // CB_GETCURSEL
+	case 0x0148: SET(text((int)w, l)); return;                            // CB_GETLBTEXT
+	case 0x0149: SET(text((int)w, 0)); return;                            // CB_GETLBTEXTLEN
+	case 0x014a: SET(addItem((int)w)); return;                            // CB_INSERTSTRING
+	case 0x014b: x->items.clear(); x->itemData.clear(); x->cur = -1; SET(0); return;   // CB_RESETCONTENT
+	case 0x014c: SET(find((int)w, false)); return;                        // CB_FINDSTRING
+	case 0x014d: { uint32_t i = find((int)w, false); if (i != 0xffffffffu) x->cur = (int)i; SET(i); return; }   // CB_SELECTSTRING
+	case 0x014e: x->cur = w < x->items.size() ? (int)w : -1; SET(x->cur < 0 ? 0xffffffffu : (uint32_t)x->cur); return;   // CB_SETCURSEL
+	case 0x0150: SET(w < x->itemData.size() ? x->itemData[w] : 0xffffffffu); return;   // CB_GETITEMDATA
+	case 0x0151: if (w < x->itemData.size()) x->itemData[w] = l; SET(0); return;       // CB_SETITEMDATA
+	case 0x0157: SET(0); return;                                          // CB_GETDROPPEDSTATE
+	case 0x0158: SET(find((int)w, true)); return;                         // CB_FINDSTRINGEXACT
+	// list boxes
+	case 0x0180: SET(addItem(-1)); return;                                // LB_ADDSTRING
+	case 0x0181: SET(addItem((int)w)); return;                            // LB_INSERTSTRING
+	case 0x0182: if (w < x->items.size()) { x->items.erase(x->items.begin() + w); x->itemData.erase(x->itemData.begin() + w); } SET(x->items.size()); return;
+	case 0x0184: x->items.clear(); x->itemData.clear(); x->cur = -1; SET(0); return;   // LB_RESETCONTENT
+	case 0x0186: x->cur = w < x->items.size() ? (int)w : -1; SET(0); return;           // LB_SETCURSEL
+	case 0x0188: SET((uint32_t)x->cur); return;                           // LB_GETCURSEL
+	case 0x0189: SET(text((int)w, l)); return;                            // LB_GETTEXT
+	case 0x018a: SET(text((int)w, 0)); return;                            // LB_GETTEXTLEN
+	case 0x018b: SET(x->items.size()); return;                            // LB_GETCOUNT
+	case 0x0199: SET(w < x->itemData.size() ? x->itemData[w] : 0xffffffffu); return;   // LB_GETITEMDATA
+	case 0x019a: if (w < x->itemData.size()) x->itemData[w] = l; SET(0); return;       // LB_SETITEMDATA
+	case 0x01a2: SET(find((int)w, true)); return;                         // LB_FINDSTRINGEXACT
+	// trackbars (WM_USER based)
+	case 0x0400: SET((uint32_t)x->pos); return;                           // TBM_GETPOS
+	case 0x0401: SET((uint32_t)x->rmin); return;
+	case 0x0402: SET((uint32_t)x->rmax); return;
+	case 0x0405: x->pos = (int)l; SET(0); return;                         // TBM_SETPOS
+	case 0x0406: x->rmin = (int16_t)(l & 0xffff); x->rmax = (int16_t)(l >> 16); SET(0); return;   // TBM_SETRANGE
+	case 0x0407: x->rmin = (int)l; SET(0); return;
+	case 0x0408: x->rmax = (int)l; SET(0); return;
+	}
+	SET(0);
+}
+static uint32_t controlProcAddr() { static uint32_t a = imports::addDynamic(U, "(control window procedure)", controlProc, 16, 0); return a; }
+static uint32_t dialogProcAddr() { static uint32_t a = imports::addDynamic(U, "DefDlgProcA", dialogProc, 16, 0); return a; }
+IMP_STD(U, DefDlgProcA, 4) { dialogProc(c); }
+IMP_STD(U, EndDialog, 2)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (Wnd* x = wnd(ARG(0))) x->dlgResult = ARG(1);
+	log("EndDialog(%u)", ARG(1));
+	SET(1);
+}
+static uint32_t dlgItem(uint32_t dlg, uint32_t id)
+{
+	std::lock_guard<std::recursive_mutex> g(mu);
+	for (auto& [h, w] : wnds) if (!w.destroyed && w.parent == dlg && w.id == id) return h;
+	return 0;
+}
+IMP_STD(U, CheckDlgButton, 3) { if (uint32_t h = dlgItem(ARG(0), ARG(1))) send(h, 0x00f1, ARG(2), 0); SET(1); }
+IMP_STD(U, IsDlgButtonChecked, 2) { uint32_t h = dlgItem(ARG(0), ARG(1)); SET(h ? send(h, 0x00f0, 0, 0) : 0); }
+IMP_STD(U, CheckRadioButton, 4) { for (uint32_t id = ARG(1); id <= ARG(2); id++) if (uint32_t h = dlgItem(ARG(0), id)) send(h, 0x00f1, id == ARG(3), 0); SET(1); }
+IMP_STD(U, GetDlgItemTextA, 4)
+{
+	uint32_t h = dlgItem(ARG(0), ARG(1));
+	if (!h || !ARG(3)) { if (ARG(3)) guest::store<uint8_t>(ARG(2), 0); SET(0); return; }
+	std::lock_guard<std::recursive_mutex> g(mu);
+	SET(putStr(ARG(2), wnd(h)->text.substr(0, ARG(3) - 1)));
+}
+IMP_STD(U, SetDlgItemTextA, 3) { uint32_t h = dlgItem(ARG(0), ARG(1)); std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(h)) x->text = ARG(2) ? gstr(ARG(2)) : ""; SET(h != 0); }
+IMP_STD(U, GetDlgItemInt, 4)
+{
+	uint32_t h = dlgItem(ARG(0), ARG(1));
+	std::string t;
+	{ std::lock_guard<std::recursive_mutex> g(mu); if (Wnd* x = wnd(h)) t = x->text; }
+	if (ARG(2)) guest::store<uint32_t>(ARG(2), h && !t.empty());
+	SET((uint32_t)atoi(t.c_str()));
+}
+IMP_STD(U, SetDlgItemInt, 4)
+{
+	uint32_t h = dlgItem(ARG(0), ARG(1));
+	std::lock_guard<std::recursive_mutex> g(mu);
+	if (Wnd* x = wnd(h)) x->text = ARG(3) ? std::to_string((int32_t)ARG(2)) : std::to_string(ARG(2));
+	SET(h != 0);
+}
 IMP_STD(U, GetDialogBaseUnits, 0) { SET(8 | 16 << 16); }
 IMP_STD(U, MapDialogRect, 2) { SET(1); }
 IMP_STD(U, GetNextDlgTabItem, 3) { SET(0); }
 IMP_STD(U, GetNextDlgGroupItem, 3) { SET(0); }
-IMP_STD(U, CheckDlgButton, 3) { SET(1); }
-IMP_STD(U, CheckRadioButton, 4) { SET(1); }
-IMP_STD(U, IsDlgButtonChecked, 2) { SET(0); }
-IMP_STD(U, GetDlgItemInt, 4) { if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); SET(0); }
-IMP_STD(U, SetDlgItemInt, 4) { SET(1); }
-IMP_STD(U, GetDlgItemTextA, 4) { if (ARG(3)) guest::store<uint8_t>(ARG(2), 0); SET(0); }
-IMP_STD(U, SetDlgItemTextA, 3) { SET(1); }
 IMP_STD(U, MessageBoxA, 4)
 {
 	log("MessageBox [%s]: %s", ARG(2) ? gstr(ARG(2)).c_str() : "", ARG(1) ? gstr(ARG(1)).c_str() : "");
