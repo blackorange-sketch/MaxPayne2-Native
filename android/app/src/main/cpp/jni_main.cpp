@@ -27,7 +27,7 @@ void onLog(const char* s)
 }
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_LauncherActivity_nativeStart(JNIEnv* env, jclass, jstring game, jstring data, jstring logFile, jint w, jint h)
+extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeStart(JNIEnv* env, jclass, jstring game, jstring data, jstring logFile, jint w, jint h)
 {
 	if (started) return JNI_FALSE;
 	started = true;
@@ -52,7 +52,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_LauncherActivity_native
 }
 
 // new log lines since the last call, joined with '\n' (empty when none)
-extern "C" JNIEXPORT jstring JNICALL Java_org_mp2native_LauncherActivity_nativePollLog(JNIEnv* env, jclass)
+extern "C" JNIEXPORT jstring JNICALL Java_org_mp2native_GameActivity_nativePollLog(JNIEnv* env, jclass)
 {
 	std::string out;
 	{

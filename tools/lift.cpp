@@ -1489,6 +1489,17 @@ static void decodeFn(Reader& r, uint32_t entry, const Options& opt, std::map<uin
 						in.succ.push_back(v);
 						work.push_back(v);
 					}
+					// no code pointer at the table address: the index may be negative (MSVC's memmove: `sub ecx, 4; jb`
+					// then [ecx*4 + table] reads the slots just below the table)
+					if (in.succ.empty())
+						for (uint32_t k = 1; k <= 4; k++)
+						{
+							uint32_t v;
+							if (!r.read(tb - k * 4, (uint8_t*)&v, 4) || !r.isCode(v)) break;
+							if (isEntryOther(v)) continue;
+							in.succ.push_back(v);
+							work.push_back(v);
+						}
 				}
 			}
 			if (jcc && in.x.op_count == 1 && in.x.operands[0].type == X86_OP_IMM)

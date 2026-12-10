@@ -238,6 +238,13 @@ int main(int argc, char** argv)
 								tableTargets.insert(v);
 								local.push_back(v);
 							}
+							for (uint32_t k = 1; k <= 4; k++)   // negative indexes (memmove's tail table)
+							{
+								uint32_t v;
+								if (!readVA(tb - k * 4, (uint8_t*)&v, 4) || !isCode(v)) break;
+								tableTargets.insert(v);
+								local.push_back(v);
+							}
 						}
 						else st[isCall ? "call_indirect_mem" : "jmp_indirect_mem"]++;
 					}

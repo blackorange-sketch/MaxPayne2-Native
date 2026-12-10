@@ -1,124 +1,389 @@
 package org.mp2native;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
-import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
-import android.widget.EditText;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
+import java.util.Random;
 
-// Bring-up launcher: the game folder, a start button and the runtime's log (how far the game gets). The log is also
-// written to <app files>/../MP2Native/log.txt on the shared storage, to send with a bug report.
+// Launcher: the game folder, its checks, controls and the log of the last run. The game itself runs in GameActivity,
+// in a process of its own (":game"), so the launcher stays when the game quits.
 public class LauncherActivity extends Activity {
-    static { System.loadLibrary("mp2native"); }
-    static native boolean nativeStart(String gameRoot, String dataRoot, String logFile, int width, int height);
-    static native String nativePollLog();
+    static final int NIGHT = 0xff0b0f16, PANEL = 0xe0121822, STEEL = 0xff1d2532, EDGE = 0xff34404f;
+    static final int TEXT = 0xffe6e9ee, DIM = 0xff8a96a6, AMBER = 0xffd9a63a, AMBER_DARK = 0xff8a6215, RED = 0xffb3262b, OK = 0xff6fbf73;
+    static final int REQ_FOLDER = 1;
 
-    private TextView log;
-    private ScrollView scroll;
-    private EditText path;
+    private SharedPreferences prefs;
+    private TextView status, logView, folderValue, checks, pads;
+    private LinearLayout pages;
+    private final TextView[] tabs = new TextView[3];
+    private ScrollView logScroll;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private boolean running;
 
+    // ---------------------------------------------------------------- layout
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        prefs = getSharedPreferences("launcher", MODE_PRIVATE);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.rgb(16, 16, 18));
-        root.setPadding(24, 16, 24, 16);
-
-        TextView title = new TextView(this);
-        title.setText("MP2 Native " + BuildConfig.VERSION_NAME + " (" + BuildConfig.BUILD_ID.substring(0, Math.min(7, BuildConfig.BUILD_ID.length())) + ") — bring-up build");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(16);
-        root.addView(title);
-
-        TextView hint = new TextView(this);
-        hint.setText("Game folder (the one with MaxPayne2.exe and data):");
-        hint.setTextColor(Color.LTGRAY);
-        root.addView(hint);
-
+        FrameLayout root = new FrameLayout(this);
+        root.addView(new Backdrop(this), new FrameLayout.LayoutParams(-1, -1));
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        path = new EditText(this);
-        path.setSingleLine(true);
-        path.setTextColor(Color.WHITE);
-        path.setText(prefs.getString("game", Environment.getExternalStorageDirectory() + "/Download/Browser/Setup"));
-        row.addView(path, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button start = new Button(this);
-        start.setText("Start");
-        start.setOnClickListener(v -> start());
-        row.addView(start);
-        root.addView(row);
+        row.setPadding(dp(28), dp(18), dp(18), dp(18));
+        root.addView(row, new FrameLayout.LayoutParams(-1, -1));
 
-        scroll = new ScrollView(this);
-        log = new TextView(this);
-        log.setTypeface(Typeface.MONOSPACE);
-        log.setTextSize(11);
-        log.setTextColor(Color.rgb(200, 220, 200));
-        log.setTextIsSelectable(true);
-        scroll.addView(log);
-        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
-        setContentView(root);
+        // left: title and the main buttons
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        row.addView(left, new LinearLayout.LayoutParams(0, -1, 0.9f));
+        left.addView(label("THE FALL OF", 12, DIM, true, 0.45f));
+        TextView title = label("MAX PAYNE 2", 40, TEXT, true, 0.06f);
+        title.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
+        title.setShadowLayer(dp(6), 0, dp(2), 0xcc000000);
+        left.addView(title);
+        TextView sub = label("NATIVE  •  ANDROID", 12, AMBER, true, 0.35f);
+        left.addView(sub);
+        View gap = new View(this);
+        left.addView(gap, new LinearLayout.LayoutParams(1, dp(18)));
+        left.addView(button("PLAY", true, v -> play()), buttonLp());
+        left.addView(button("GAME FOLDER", false, v -> pickFolder()), buttonLp());
+        left.addView(button("EXIT", false, v -> finish()), buttonLp());
+        View spacer = new View(this);
+        left.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
+        status = label("", 11, DIM, false, 0.05f);
+        left.addView(status);
+        String id = BuildConfig.BUILD_ID;
+        left.addView(label("v" + BuildConfig.VERSION_NAME + "  •  " + id.substring(0, Math.min(7, id.length())) + "  •  no picture yet: bring-up build", 10, 0xff5d6878, false, 0.05f));
 
-        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-            append("The app needs access to all files to read the game folder: allow it on the next screen, then come back.");
-            try {
-                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
-            } catch (Exception e) {
-                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-            }
+        // right: tabbed panel
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable pbg = new GradientDrawable();
+        pbg.setColor(PANEL);
+        pbg.setStroke(dp(1), EDGE);
+        pbg.setCornerRadius(dp(4));
+        panel.setBackground(pbg);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -1, 1.25f);
+        plp.leftMargin = dp(18);
+        row.addView(panel, plp);
+
+        LinearLayout tabRow = new LinearLayout(this);
+        String[] names = {"GAME", "CONTROLS", "LOG"};
+        for (int i = 0; i < 3; i++) {
+            final int k = i;
+            TextView t = label(names[i], 12, DIM, true, 0.25f);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, dp(12), 0, dp(10));
+            t.setOnClickListener(v -> showTab(k));
+            tabs[i] = t;
+            tabRow.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
         }
+        panel.addView(tabRow);
+        View rule = new View(this);
+        rule.setBackgroundColor(EDGE);
+        panel.addView(rule, new LinearLayout.LayoutParams(-1, dp(1)));
+
+        pages = new LinearLayout(this);
+        panel.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1f));
+        pages.addView(gamePage(), new LinearLayout.LayoutParams(-1, -1));
+        pages.addView(controlsPage(), new LinearLayout.LayoutParams(-1, -1));
+        pages.addView(logPage(), new LinearLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        showTab(0);
     }
 
-    private void append(String s) {
-        log.append(s);
-        if (!s.endsWith("\n")) log.append("\n");
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    private View gamePage() {
+        ScrollView s = new ScrollView(this);
+        LinearLayout p = page();
+        s.addView(p);
+        p.addView(heading("Game folder"));
+        folderValue = label("", 13, TEXT, false, 0);
+        folderValue.setPadding(0, dp(2), 0, dp(8));
+        p.addView(folderValue);
+        p.addView(button("CHANGE…", false, v -> pickFolder()), new LinearLayout.LayoutParams(dp(150), dp(40)));
+        p.addView(heading("Checks"));
+        checks = label("", 13, TEXT, false, 0);
+        checks.setLineSpacing(dp(3), 1f);
+        p.addView(checks);
+        p.addView(heading("About"));
+        p.addView(label("Max Payne 2 (PC, patch 1.01) recompiled for arm64 — no emulator. You need your own copy of the game: "
+                + "the folder with MaxPayne2.exe, its DLLs and the data folder (unpacked data or .ras archives).", 12, DIM, false, 0));
+        return s;
     }
 
-    private void start() {
-        if (running) return;
-        String game = path.getText().toString().trim();
-        if (!new File(game, "MaxPayne2.exe").exists()) {
-            append("MaxPayne2.exe is not in " + game);
+    private View controlsPage() {
+        ScrollView s = new ScrollView(this);
+        LinearLayout p = page();
+        s.addView(p);
+        p.addView(heading("Touch"));
+        p.addView(label("Two virtual sticks (move / aim), shoot, jump, Bullet Time, reload and weapon buttons — "
+                + "they arrive together with the picture (render driver).", 12, DIM, false, 0));
+        p.addView(heading("Gamepad"));
+        p.addView(label("The game's own joystick support is used, with a PS2-style default layout; remapping will be here.", 12, DIM, false, 0));
+        pads = label("", 13, TEXT, false, 0);
+        pads.setPadding(0, dp(8), 0, 0);
+        p.addView(pads);
+        return s;
+    }
+
+    private View logPage() {
+        LinearLayout p = page();
+        p.addView(label("Log of the last run (" + logFile() + ")", 11, DIM, false, 0));
+        logScroll = new ScrollView(this);
+        logView = new TextView(this);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        logView.setTextColor(0xffb9c9b9);
+        logView.setTextIsSelectable(true);
+        logScroll.addView(logView);
+        p.addView(logScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        return p;
+    }
+
+    private void showTab(int k) {
+        for (int i = 0; i < 3; i++) {
+            pages.getChildAt(i).setVisibility(i == k ? View.VISIBLE : View.GONE);
+            tabs[i].setTextColor(i == k ? AMBER : DIM);
+            tabs[i].setBackgroundColor(i == k ? 0x22d9a63a : 0);
+        }
+        if (k == 1) refreshPads();
+        if (k == 2) loadLog();
+    }
+
+    // ---------------------------------------------------------------- state
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refresh();
+        loadLog();
+    }
+
+    static File logFile() { return new File(Environment.getExternalStorageDirectory(), "MP2Native/log.txt"); }
+    String gameRoot() { return prefs.getString("game", Environment.getExternalStorageDirectory() + "/Download/Browser/Setup"); }
+
+    private boolean storageOk() { return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager(); }
+
+    private void refresh() {
+        String g = gameRoot();
+        folderValue.setText(g);
+        if (!storageOk()) {
+            status.setText("STORAGE ACCESS NEEDED  •  tap PLAY to grant it");
+            status.setTextColor(RED);
+            checks.setText("The app cannot read the game folder without access to all files.");
             return;
         }
-        getSharedPreferences("launcher", MODE_PRIVATE).edit().putString("game", game).apply();
-        File out = new File(Environment.getExternalStorageDirectory(), "MP2Native");
-        out.mkdirs();
-        File logFile = new File(out, "log.txt");
-        logFile.delete();
-        DisplayMetrics dm = new DisplayMetrics();
-        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
-        int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
-        running = nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h);
-        append("started: log also in " + logFile);
-        handler.post(new Runnable() {
-            @Override public void run() {
-                String s = nativePollLog();
-                if (!s.isEmpty()) append(s);
-                handler.postDelayed(this, 200);
+        File root = new File(g);
+        boolean exe = new File(root, "MaxPayne2.exe").exists();
+        boolean data = new File(root, "data").isDirectory() || hasRas(root);
+        boolean driver = new File(root, "e2_d3d8_driver_mfc.dll").exists() || new File(root, "e2driver/e2_d3d8_driver_mfc.dll").exists();
+        boolean movies = new File(root, "movies").isDirectory();
+        StringBuilder sb = new StringBuilder();
+        sb.append(mark(exe)).append("  MaxPayne2.exe\n");
+        sb.append(mark(data)).append("  game data (data folder or .ras archives)\n");
+        sb.append(mark(driver)).append("  render driver DLL (folder or e2driver)\n");
+        sb.append(mark(movies)).append("  movies (optional)");
+        checks.setText(sb.toString());
+        boolean ready = exe && data;
+        status.setText(ready ? "GAME: " + g : "GAME FOLDER NOT FOUND  •  tap GAME FOLDER");
+        status.setTextColor(ready ? DIM : RED);
+    }
+
+    private static boolean hasRas(File root) {
+        String[] l = root.list();
+        if (l != null) for (String n : l) if (n.toLowerCase().endsWith(".ras")) return true;
+        return false;
+    }
+
+    private static String mark(boolean ok) { return ok ? "✔" : "✖"; }
+
+    private void refreshPads() {
+        StringBuilder sb = new StringBuilder();
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int src = d.getSources();
+            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
+                sb.append("✔  ").append(d.getName()).append('\n');
+        }
+        pads.setText(sb.length() == 0 ? "No gamepad connected." : "Connected:\n" + sb);
+    }
+
+    private void loadLog() {
+        if (logView == null) return;
+        File f = logFile();
+        StringBuilder sb = new StringBuilder();
+        if (storageOk() && f.exists()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                int n = 0;
+                while ((line = r.readLine()) != null && n++ < 3000) sb.append(line).append('\n');
+            } catch (Exception e) {
+                sb.append("cannot read the log: ").append(e);
             }
-        });
+        } else sb.append("No run yet.");
+        logView.setText(sb);
+        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    // ---------------------------------------------------------------- actions
+    private void requestStorage() {
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+        }
+    }
+
+    private void play() {
+        if (!storageOk()) { requestStorage(); return; }
+        if (!new File(gameRoot(), "MaxPayne2.exe").exists()) { pickFolder(); return; }
+        startActivity(new Intent(this, GameActivity.class).putExtra("game", gameRoot()));
+    }
+
+    private void pickFolder() {
+        if (!storageOk()) { requestStorage(); return; }
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER);
+        } catch (Exception e) {
+            status.setText("No folder picker on this device: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_FOLDER || res != RESULT_OK || data == null || data.getData() == null) return;
+        // tree id "primary:Download/Browser/Setup" or "1234-ABCD:Games/MP2" -> a file path (the app has all-files access)
+        String id = DocumentsContract.getTreeDocumentId(data.getData());
+        int c = id.indexOf(':');
+        String vol = c < 0 ? "primary" : id.substring(0, c), rel = c < 0 ? "" : id.substring(c + 1);
+        String base = vol.equalsIgnoreCase("primary") ? Environment.getExternalStorageDirectory().getPath() : "/storage/" + vol;
+        String path = rel.isEmpty() ? base : base + "/" + rel;
+        prefs.edit().putString("game", path).apply();
+        refresh();
+    }
+
+    // ---------------------------------------------------------------- widgets
+    int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+    TextView label(String s, float sp, int color, boolean bold, float spacing) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        t.setLetterSpacing(spacing);
+        return t;
+    }
+
+    TextView heading(String s) {
+        TextView t = label(s.toUpperCase(), 11, AMBER, true, 0.25f);
+        t.setPadding(0, dp(14), 0, dp(4));
+        return t;
+    }
+
+    LinearLayout page() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setPadding(dp(18), dp(8), dp(18), dp(12));
+        return p;
+    }
+
+    LinearLayout.LayoutParams buttonLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(230), dp(46));
+        lp.bottomMargin = dp(10);
+        return lp;
+    }
+
+    TextView button(String s, boolean primary, View.OnClickListener l) {
+        TextView t = label(s, 14, primary ? 0xff1a1306 : TEXT, true, 0.2f);
+        t.setGravity(Gravity.CENTER);
+        StateListDrawable st = new StateListDrawable();
+        st.addState(new int[]{android.R.attr.state_pressed}, face(primary ? 0xfff0c460 : 0xff2b3647, primary ? AMBER_DARK : 0xff1d2532, primary ? 0xffffe29a : EDGE));
+        st.addState(new int[]{}, face(primary ? AMBER : STEEL, primary ? AMBER_DARK : 0xff131a24, primary ? 0xffffd57a : EDGE));
+        t.setBackground(st);
+        t.setOnClickListener(l);
+        t.setClickable(true);
+        return t;
+    }
+
+    GradientDrawable face(int top, int bottom, int edge) {
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        g.setCornerRadius(dp(3));
+        g.setStroke(dp(1), edge);
+        return g;
+    }
+
+    // Night backdrop: a cold glow, slanted rain and a vignette (drawn, no game artwork)
+    static class Backdrop extends View {
+        final Paint glow = new Paint(), rain = new Paint(Paint.ANTI_ALIAS_FLAG), vignette = new Paint();
+        final float[] drops = new float[180 * 3];
+        final Random rnd = new Random(7);
+        long last;
+
+        Backdrop(Context c) {
+            super(c);
+            rain.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = 0; i < drops.length; i += 3) { drops[i] = rnd.nextFloat(); drops[i + 1] = rnd.nextFloat(); drops[i + 2] = 0.4f + rnd.nextFloat() * 0.6f; }
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            glow.setShader(new RadialGradient(w * 0.72f, h * 0.25f, Math.max(w, h) * 0.75f, new int[]{0xff2a3a55, 0xff121a28, NIGHT}, new float[]{0, 0.5f, 1}, Shader.TileMode.CLAMP));
+            vignette.setShader(new LinearGradient(0, 0, w * 0.55f, 0, new int[]{0xcc05070b, 0x0005070b}, null, Shader.TileMode.CLAMP));
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            int w = getWidth(), h = getHeight();
+            cv.drawRect(0, 0, w, h, glow);
+            long now = System.nanoTime();
+            float dt = last == 0 ? 0 : Math.min(0.05f, (now - last) / 1e9f);
+            last = now;
+            for (int i = 0; i < drops.length; i += 3) {
+                float sp = drops[i + 2];
+                drops[i + 1] += dt * 0.9f * sp;
+                drops[i] -= dt * 0.25f * sp;
+                if (drops[i + 1] > 1.05f) { drops[i + 1] = -0.05f; drops[i] = rnd.nextFloat() * 1.2f; }
+                float x = drops[i] * w, y = drops[i + 1] * h, len = h * 0.045f * sp;
+                rain.setColor(Color.argb((int) (40 + 70 * sp), 190, 210, 240));
+                rain.setStrokeWidth(1.2f + sp);
+                cv.drawLine(x, y, x - len * 0.28f, y + len, rain);
+            }
+            cv.drawRect(0, 0, w, h, vignette);
+            postInvalidateOnAnimation();
+        }
     }
 }
