@@ -67,6 +67,15 @@ jobs:
           g++ -std=c++17 -O0 -w -c -Iruntime -Ilifted lifted/lifted_table.cpp -o /tmp/lt.o
           echo "generated code compiles"
 
+      # The report on the run's page (readable on a phone without downloading the artifact)
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Lifter coverage'; echo '```'; sed -n '1,/^unsupported by mnemonic/p' lift-stats.txt 2>/dev/null; echo '```'
+            echo '### Win32 imports for the runtime'; echo '```'; grep -E '^(host|[A-Z0-9]+\.DLL)' host-imports.txt 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # Only statistics (counts, mnemonics, import names) leave the job, no game code.
       - uses: actions/upload-artifact@v4
         with:
