@@ -8,7 +8,7 @@ endif()
 set(RUNTIME_SRC
   jni_main.cpp
   ${RT}/guest.cpp ${RT}/imports.cpp ${RT}/loader.cpp ${RT}/heap.cpp ${RT}/rt.cpp ${RT}/fmt.cpp ${RT}/kernel32.cpp
-  ${RT}/kernel32_more.cpp ${RT}/advapi32.cpp ${RT}/user32.cpp ${RT}/gdi32.cpp ${RT}/misc.cpp ${RT}/d3d9stub.cpp ${RT}/d3d8.cpp ${RT}/d3d8_null.cpp ${RT}/dsound.cpp ${RT}/eh.cpp
+  ${RT}/kernel32_more.cpp ${RT}/advapi32.cpp ${RT}/user32.cpp ${RT}/gdi32.cpp ${RT}/misc.cpp ${RT}/d3d9stub.cpp ${RT}/d3d8.cpp ${RT}/d3d8_null.cpp ${RT}/dsound.cpp ${RT}/dinput.cpp ${RT}/eh.cpp
   ${RT}/launch.cpp)
 file(GLOB LIFTED_SRC ${LIFTED_DIR}/lifted_*.cpp)
 add_library(mp2native SHARED ${RUNTIME_SRC} ${LIFTED_SRC})
