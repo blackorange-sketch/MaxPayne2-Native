@@ -142,6 +142,7 @@ int main(int argc, char** argv)
 	std::map<std::string, uint64_t> exotic;
 
 	std::set<uint32_t> immCand;
+	std::set<uint32_t> immPushMov;   // the immediates of push / mov (not branch targets)
 	auto drain = [&]()
 	{
 	while (!work.empty())
@@ -198,7 +199,7 @@ int main(int argc, char** argv)
 							bool sectionStart = sc && (sc->flags & 0x20000000) && v - imageBase == sc->va;
 							if (v >= imageBase && isCode(v) && (sectionStart || (readVA(v - 1, &prev, 1) && (prev == 0xcc || prev == 0xc3 || prev == 0x90 || prev == 0xc2))) && !funcs.count(v))
 							{ addFunc(v); st["imm_code_seed"]++; }
-							else if (v >= imageBase && isCode(v)) immCand.insert(v);
+							else if (v >= imageBase && isCode(v)) { immCand.insert(v); if (id == X86_INS_PUSH || id == X86_INS_MOV) immPushMov.insert(v); }
 						}
 				if (id == X86_INS_CALL || id == X86_INS_JMP || (insn->detail->groups_count && false)) {}
 				bool isJcc = false, isCall = id == X86_INS_CALL, isJmp = id == X86_INS_JMP;
@@ -269,6 +270,19 @@ int main(int argc, char** argv)
 		for (uint32_t v : immCand)
 			if (!funcs.count(v) && !seenInsn.count(v) && (at(v - 2, 0xeb) || at(v - 5, 0xe9) || at(v - 1, 0xc3) || at(v - 3, 0xc2)))
 			{ addFunc(v); st["imm_code_seed2"]++; again = true; }
+		// ... and immediates pointing at a decoded instruction right after a call: the call does not return (e.g.
+		// msvcr71's _endthreadex calls ExitThread and _threadstartex follows; _beginthreadex passes it to CreateThread),
+		// so the decoder ran on into the next function
+		for (uint32_t v : immPushMov)
+		{
+			// the call may be followed by dead one-byte pops (`call [ExitThread]; pop esi`)
+			uint8_t b[2] = {};
+			uint32_t e = v;
+			for (int k = 0; k < 3 && seenInsn.count(e - 1) && readVA(e - 1, b, 1) && ((b[0] >= 0x58 && b[0] <= 0x5f) || b[0] == 0xc9); k++) e--;
+			bool afterCall = (seenInsn.count(e - 5) && readVA(e - 5, b, 1) && b[0] == 0xe8) ||
+				(seenInsn.count(e - 6) && readVA(e - 6, b, 2) && b[0] == 0xff && b[1] == 0x15);
+			if (!funcs.count(v) && seenInsn.count(v) && afterCall) { addFunc(v); st["imm_code_seed_after_call"]++; again = true; }
+		}
 		if (again) drain();
 	}
 	// Immediates that point into code right after bytes no decoded instruction covers (data inside the code section,
