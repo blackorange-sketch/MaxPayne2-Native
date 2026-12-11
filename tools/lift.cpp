@@ -916,10 +916,18 @@ struct Gen
 			}
 			else
 			{
-				if (sz != 4) { ok = false; break; }
 				// imul r, r/m   or   imul r, r/m, imm
 				std::string a = x.op_count == 2 ? e.rd(op(0)) : e.rd(op(1));
 				std::string b = x.op_count == 2 ? e.rd(op(1)) : fmt("(uint32_t)%s", hex((uint32_t)op(2).imm).c_str());
+				if (sz == 2)
+				{
+					e.line("{ int32_t p = (int32_t)(int16_t)" + a + " * (int32_t)(int16_t)" + b + ";");
+					e.flag(CF, "p != (int16_t)p"); e.flag(OF, "p != (int16_t)p");
+					e.line(e.wr(op(0), "(uint16_t)p"));
+					e.line("}");
+					break;
+				}
+				if (sz != 4) { ok = false; break; }
 				e.line("{ int64_t p = (int64_t)(int32_t)" + a + " * (int32_t)" + b + ";");
 				e.flag(CF, "p != (int64_t)(int32_t)p"); e.flag(OF, "p != (int64_t)(int32_t)p");
 				e.line(e.wr(op(0), "(uint32_t)p"));
