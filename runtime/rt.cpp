@@ -24,6 +24,7 @@ static FILE* logFp;
 static std::mutex logMu;
 
 void (*logHook)(const char*) = nullptr;
+std::atomic<uint64_t> logLines{0};
 void log(const char* f, ...)
 {
 	char buf[2048];
@@ -32,6 +33,7 @@ void log(const char* f, ...)
 	vsnprintf(buf, sizeof buf, f, ap);
 	va_end(ap);
 	std::lock_guard<std::mutex> l(logMu);
+	logLines++;
 	if (!logFp && !config.logFile.empty()) logFp = fopen(config.logFile.c_str(), "a");
 	static const auto t0 = std::chrono::steady_clock::now();
 	char ts[24] = "";

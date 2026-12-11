@@ -304,7 +304,7 @@ static void loadLibrary(CPU* c, const std::string& n)
 	static const std::set<std::string> missing = {"d3d8d.dll", "binkw32.dll"};
 	if (missing.count(l) || l.find("_driver_mfc") != std::string::npos || l.find("_cpu_mfc") != std::string::npos)
 	{
-		log("LoadLibrary(%s): not available", n.c_str());
+		{ static std::map<std::string, int> seen; if (seen[n]++ < 2) log("LoadLibrary(%s): not available", n.c_str()); }
 		setLastError(126); SET(0); return;
 	}
 	// Windows' own DLLs get a stand-in handle (GetProcAddress binds runtime functions); anything else - MFC's
@@ -315,7 +315,7 @@ static void loadLibrary(CPU* c, const std::string& n)
 	std::string key = l.find('.') == std::string::npos ? l + ".dll" : l;
 	if (!system.count(key)) { log("LoadLibrary(%s): not available", n.c_str()); setLastError(126); SET(0); return; }
 	uint32_t h = loader::fakeHandle(n);
-	log("LoadLibrary(%s) -> system DLL %08x", n.c_str(), h);
+	{ static std::map<std::string, int> seen; if (seen[n]++ < 2) log("LoadLibrary(%s) -> system DLL %08x", n.c_str(), h); }
 	SET(h);
 }
 IMP_STD(K, LoadLibraryA, 1) { loadLibrary(c, gstr(ARG(0))); }
@@ -337,7 +337,7 @@ IMP_STD(K, GetProcAddress, 2)
 	if (it == loader::fakeNames.end()) { setLastError(126); SET(0); return; }
 	uint32_t stub = imports::bind(it->second, name);
 	auto* e = imports::lookup(stub);
-	if (e && !e->fn) { log("GetProcAddress(%s, %s): not implemented, returns 0", it->second.c_str(), name.c_str()); setLastError(127); SET(0); return; }
+	if (e && !e->fn) { static std::map<std::string, int> seen; if (seen[it->second + "!" + name]++ < 1) log("GetProcAddress(%s, %s): not implemented, returns 0", it->second.c_str(), name.c_str()); setLastError(127); SET(0); return; }
 	SET(stub);
 }
 IMP_STD(K, DisableThreadLibraryCalls, 1) { SET(1); }

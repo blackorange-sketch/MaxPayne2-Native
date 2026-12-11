@@ -98,6 +98,7 @@ void eventReset(uint32_t h);
 int waitHandles(const uint32_t* hs, int n, bool all, uint32_t ms);
 void traceRegister(uint32_t tid);
 void traceDump();
+extern std::atomic<uint64_t> logLines;   // lines logged so far (the stall detector watches it)
 void profDump();
 void traceDumpCurrent(int n);   // ring of the calling thread only
 void watchArm(uint32_t guestAddr);   // write-protect the page; the next write is logged with the writer's call ring

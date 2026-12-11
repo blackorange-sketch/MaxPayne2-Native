@@ -3,6 +3,10 @@
 #include "launch.h"
 
 #include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
 #include <pthread.h>
 #include <cstdio>
 #include <unistd.h>
@@ -32,9 +36,54 @@ static void onFault(int sig, siginfo_t* si, void*)
 	_exit(71);
 }
 
+// a signal stack for this thread, so that a stack overflow still reaches onFault and gets logged
+void installAltStack()
+{
+	static thread_local bool done = false;
+	if (done) return;
+	done = true;
+	stack_t ss{};
+	ss.ss_size = 256 * 1024;
+	ss.ss_sp = malloc(ss.ss_size);
+	if (ss.ss_sp) sigaltstack(&ss, nullptr);
+}
+
+static void onOtherSignal(int sig)
+{
+	char buf[160];
+	snprintf(buf, sizeof buf, "FATAL: signal %d (%s) in the runtime\n", sig, sig == SIGABRT ? "abort: e.g. an uncaught host exception" : sig == SIGFPE ? "arithmetic" : "illegal instruction");
+	write(2, buf, strlen(buf));
+	if (!config.logFile.empty()) log("%s", buf);
+	traceDump();
+	_exit(73);
+}
+
+// lines stop coming for a while: log what every guest thread did last (a hang, not a crash)
+static void stallWatch()
+{
+	spawnHostThread([] {
+		uint64_t last = logLines.load();
+		int quiet = 0, reported = 0;
+		for (;;)
+		{
+			sleep(5);
+			uint64_t n = logLines.load();
+			if (n != last) { last = n; quiet = 0; continue; }
+			quiet += 5;
+			if (quiet == 20 || (quiet > 20 && quiet - reported >= 120))
+			{
+				reported = quiet;
+				log("stall: no log lines for %d s; last functions of each thread:", quiet);
+				traceDump();
+				last = logLines.load();
+			}
+		}
+	}, 1 << 20);
+}
+
 void spawnHostThread(std::function<void()> fn, size_t stackBytes)
 {
-	auto* f = new std::function<void()>(std::move(fn));
+	auto* f = new std::function<void()>([fn = std::move(fn)] { installAltStack(); fn(); });
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, stackBytes);
@@ -53,6 +102,20 @@ int launch()
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 	sigaction(SIGSEGV, &sa, nullptr);
 	sigaction(SIGBUS, &sa, nullptr);
+	installAltStack();
+	signal(SIGABRT, onOtherSignal);
+	signal(SIGFPE, onOtherSignal);
+	signal(SIGILL, onOtherSignal);
+	std::set_terminate([] {
+		const char* what = "unknown";
+		try { if (auto e = std::current_exception()) std::rethrow_exception(e); }
+		catch (const std::exception& ex) { what = ex.what(); }
+		catch (...) {}
+		log("FATAL: uncaught host exception (%s)", what);
+		traceDump();
+		_exit(74);
+	});
+	stallWatch();
 
 	log("Max Payne 2 Native (build %s): game %s, data %s, command line %s", buildId.substr(0, 7).c_str(), config.gameRoot.c_str(), config.dataRoot.c_str(), commandLine().c_str());
 	if (!guest::init()) fatal("cannot reserve the 4 GiB guest window");
