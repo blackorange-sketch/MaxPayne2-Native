@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "dsound_host.h"
 #include "rt.h"
 
 #define D "DSOUND.dll"
@@ -71,6 +72,10 @@ struct Listener { Vec p, front{0, 0, 1}, top{0, 1, 0}; float rolloff = 1.f; } li
 std::mutex mu, mixMu;
 std::map<uint32_t, Obj*> objs;
 std::vector<Obj*> playingList;
+
+// host streams (movie sound): interleaved 16-bit PCM queued by the runtime, mixed like a playing buffer
+struct HostStream { int rate = 44100, channels = 2; std::vector<int16_t> q; size_t head = 0; double frac = 0; float volume = 1.f; };
+std::vector<HostStream*> hostStreams;
 uint32_t vtables[KCount] = {};
 std::vector<std::pair<Kind, std::string>> methodNames;
 int outRate = 48000;
@@ -160,6 +165,27 @@ void mix(float* acc, int frames)
 				}
 			}
 			bi++;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> l(mixMu);
+		for (HostStream* h : hostStreams)
+		{
+			double step = (double)h->rate / outRate;
+			int ch = h->channels;
+			for (int i = 0; i < frames; i++)
+			{
+				size_t f = h->head + (size_t)h->frac * ch;
+				if (f + ch > h->q.size()) break;   // starved: silence
+				float lv = h->q[f] / 32768.f, rv = ch >= 2 ? h->q[f + 1] / 32768.f : lv;
+				acc[2 * i] += lv * h->volume;
+				acc[2 * i + 1] += rv * h->volume;
+				h->frac += step;
+			}
+			size_t used = (size_t)h->frac;
+			h->head += used * ch;
+			h->frac -= (double)used;
+			if (h->head > (1u << 16)) { h->q.erase(h->q.begin(), h->q.begin() + (long)h->head); h->head = 0; }
 		}
 	}
 	for (uint32_t ev : fire) eventSet(ev);
@@ -568,3 +594,37 @@ namespace rt { void audioPause(bool p) { if (stream) { aaudio_result_t r = p ? A
 #else
 namespace rt { void audioPause(bool) {} }
 #endif
+
+namespace dsound
+{
+void* streamOpen(int rate, int channels)
+{
+	auto* h = new HostStream;
+	h->rate = rate; h->channels = std::max(1, std::min(channels, 2));
+	startAudio();
+	std::lock_guard<std::mutex> l(mixMu);
+	hostStreams.push_back(h);
+	return h;
+}
+void streamWrite(void* s, const int16_t* pcm, int frames)
+{
+	auto* h = (HostStream*)s;
+	std::lock_guard<std::mutex> l(mixMu);
+	h->q.insert(h->q.end(), pcm, pcm + (size_t)frames * h->channels);
+}
+int streamQueued(void* s)
+{
+	auto* h = (HostStream*)s;
+	std::lock_guard<std::mutex> l(mixMu);
+	return (int)((h->q.size() - h->head) / h->channels);
+}
+void streamClose(void* s)
+{
+	auto* h = (HostStream*)s;
+	{
+		std::lock_guard<std::mutex> l(mixMu);
+		hostStreams.erase(std::remove(hostStreams.begin(), hostStreams.end(), h), hostStreams.end());
+	}
+	delete h;
+}
+}

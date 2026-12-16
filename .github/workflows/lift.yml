@@ -87,6 +87,19 @@ jobs:
       # beyond the compiled program, which needs the user's own game folder to run
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '17' }
+      # FFmpeg with only the Bink decoders and demuxer (movies), arm64, cached between runs
+      - name: Cache FFmpeg (Bink)
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-android
+          key: ffmpeg-bink-n7.1-arm64-${{ hashFiles('tools/build_ffmpeg.sh') }}
+      - name: Build FFmpeg (Bink only)
+        if: steps.ffcache.outputs.cache-hit != 'true'
+        run: |
+          git clone -q --depth 1 -b n7.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          sh tools/build_ffmpeg.sh ffmpeg-src ffmpeg-android "${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          rm -rf ffmpeg-android/build
       - name: Accept Android licences
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
       - uses: gradle/actions/setup-gradle@v5
@@ -94,7 +107,7 @@ jobs:
       - name: Build APK
         working-directory: android
         run: |
-          gradle assembleDebug -PbuildId=${{ github.sha }} -PversionName=nightly -PversionCode=${{ github.run_number }} -PliftedDir=${{ github.workspace }}/lifted --no-daemon -q
+          gradle assembleDebug -PbuildId=${{ github.sha }} -PversionName=nightly -PversionCode=${{ github.run_number }} -PliftedDir=${{ github.workspace }}/lifted -PffmpegDir=${{ github.workspace }}/ffmpeg-android --no-daemon -q
           cp app/build/outputs/apk/debug/app-debug.apk ../mp2-native.apk
           ls -la ../mp2-native.apk
       - name: Publish nightly

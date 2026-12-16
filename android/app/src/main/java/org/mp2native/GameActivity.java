@@ -28,6 +28,7 @@ public class GameActivity extends Activity {
     static native String nativePollLog();
     static native void nativeSurface(Object surface);
     static native long nativeFramesShown();
+    static native void nativeTouch(int action, float x, float y, int viewW, int viewH);
 
     private TextView log;
     private ScrollView scroll;
@@ -51,6 +52,12 @@ public class GameActivity extends Activity {
             @Override public void surfaceCreated(SurfaceHolder h) { nativeSurface(h.getSurface()); }
             @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) { nativeSurface(h.getSurface()); }
             @Override public void surfaceDestroyed(SurfaceHolder h) { nativeSurface(null); }
+        });
+        view.setOnTouchListener((v, e) -> {
+            int a = e.getActionMasked();
+            int act = a == android.view.MotionEvent.ACTION_DOWN ? 0 : (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) ? 1 : 2;
+            nativeTouch(act, e.getX(), e.getY(), v.getWidth(), v.getHeight());
+            return true;
         });
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         scroll = new ScrollView(this);

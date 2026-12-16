@@ -14,6 +14,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DCMAKE_BUILD_TYPE=Release", "-DLIFTED_DIR=" + (project.findProperty('liftedDir') ?: ''),
+                          "-DFFMPEG_DIR=" + (project.findProperty('ffmpegDir') ?: ''),
                           *(project.hasProperty('useCcache') ? ["-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DCMAKE_C_COMPILER_LAUNCHER=ccache"] : [])
                 cppFlags '-std=c++17'
             }
