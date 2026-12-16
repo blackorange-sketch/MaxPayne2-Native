@@ -143,9 +143,10 @@ unsigned condMask(unsigned id)
 {
 	switch (id)
 	{
-	case X86_INS_JE: case X86_INS_JNE: case X86_INS_SETE: case X86_INS_SETNE: case X86_INS_CMOVE: case X86_INS_CMOVNE: return 1u << ZF;
-	case X86_INS_JB: case X86_INS_JAE: case X86_INS_SETB: case X86_INS_SETAE: case X86_INS_CMOVB: case X86_INS_CMOVAE: return 1u << CF;
-	case X86_INS_JBE: case X86_INS_JA: case X86_INS_SETBE: case X86_INS_SETA: case X86_INS_CMOVBE: case X86_INS_CMOVA: return (1u << CF) | (1u << ZF);
+	case X86_INS_JE: case X86_INS_JNE: case X86_INS_SETE: case X86_INS_SETNE: case X86_INS_CMOVE: case X86_INS_CMOVNE: case X86_INS_FCMOVE: case X86_INS_FCMOVNE: return 1u << ZF;
+	case X86_INS_JB: case X86_INS_JAE: case X86_INS_SETB: case X86_INS_SETAE: case X86_INS_CMOVB: case X86_INS_CMOVAE: case X86_INS_FCMOVB: case X86_INS_FCMOVNB: return 1u << CF;
+	case X86_INS_JBE: case X86_INS_JA: case X86_INS_SETBE: case X86_INS_SETA: case X86_INS_CMOVBE: case X86_INS_CMOVA: case X86_INS_FCMOVBE: case X86_INS_FCMOVNBE: return (1u << CF) | (1u << ZF);
+	case X86_INS_FCMOVU: case X86_INS_FCMOVNU: return 1u << PF;
 	case X86_INS_JS: case X86_INS_JNS: case X86_INS_SETS: case X86_INS_SETNS: case X86_INS_CMOVS: case X86_INS_CMOVNS: return 1u << SF;
 	case X86_INS_JP: case X86_INS_JNP: case X86_INS_SETP: case X86_INS_SETNP: case X86_INS_CMOVP: case X86_INS_CMOVNP: return 1u << PF;
 	case X86_INS_JO: case X86_INS_JNO: case X86_INS_SETO: case X86_INS_SETNO: case X86_INS_CMOVO: case X86_INS_CMOVNO: return 1u << OF;
@@ -159,6 +160,14 @@ std::string condExpr(unsigned id)
 {
 	switch (id)
 	{
+	case X86_INS_FCMOVE: return "zf";
+	case X86_INS_FCMOVNE: return "!zf";
+	case X86_INS_FCMOVB: return "cf";
+	case X86_INS_FCMOVNB: return "!cf";
+	case X86_INS_FCMOVBE: return "(cf|zf)";
+	case X86_INS_FCMOVNBE: return "!(cf|zf)";
+	case X86_INS_FCMOVU: return "pf";
+	case X86_INS_FCMOVNU: return "!pf";
 	case X86_INS_JE: case X86_INS_SETE: case X86_INS_CMOVE: return "zf";
 	case X86_INS_JNE: case X86_INS_SETNE: case X86_INS_CMOVNE: return "!zf";
 	case X86_INS_JB: case X86_INS_SETB: case X86_INS_CMOVB: return "cf";
@@ -879,6 +888,27 @@ struct Gen
 		}
 		case X86_INS_SHL: case X86_INS_SHR: case X86_INS_SAR: shift(); break;
 		case X86_INS_ROL: case X86_INS_ROR: rotate(); break;
+		case X86_INS_RCL: case X86_INS_RCR:
+		{
+			// through the carry, one bit at a time (counts are small: msvcr71's 64-bit shifts use 1)
+			bool mem = op(0).type == X86_OP_MEM;
+			std::string t = ty(sz);
+			int bits = sz * 8;
+			if (mem) e.line("uint32_t ea = " + e.ea(op(0)) + ";");
+			std::string cnt = x.op_count == 1 ? "1" : e.rd(op(1), nullptr, 1);
+			e.line("{ " + t + " a = " + e.rd(op(0), mem ? "ea" : nullptr) + "; unsigned n = (" + cnt + ") & 31; unsigned cy = cf ? 1u : 0u;");
+			if (id == X86_INS_RCL)
+				e.line(fmt("for (unsigned k = 0; k < n; k++) { unsigned o = (a >> %d) & 1; a = (%s)((a << 1) | cy); cy = o; }", bits - 1, t.c_str()));
+			else
+				e.line(fmt("for (unsigned k = 0; k < n; k++) { unsigned o = a & 1; a = (%s)((a >> 1) | ((%s)cy << %d)); cy = o; }", t.c_str(), t.c_str(), bits - 1));
+			e.line("if (n) {");
+			e.flag(CF, "cy");
+			e.flag(OF, id == X86_INS_RCL ? fmt("((a >> %d) & 1) ^ cy", bits - 1) : fmt("((a >> %d) ^ (a >> %d)) & 1", bits - 1, bits - 2));
+			e.line("}");
+			e.line(e.wr(op(0), "a", mem ? "ea" : nullptr));
+			e.line("}");
+			break;
+		}
 
 		case X86_INS_BSWAP: e.line(e.wr(op(0), "__builtin_bswap32(" + e.rd(op(0)) + ")")); break;
 
@@ -1301,6 +1331,11 @@ struct Gen
 		case X86_INS_FCHS: e.line("ST(c, 0) = -ST(c, 0);"); break;
 		case X86_INS_FTST: e.line("fsetcc(c, ST(c, 0), 0.0);"); break;
 		case X86_INS_FXAM: e.line("fxam(c);"); break;
+		case X86_INS_FCMOVE: case X86_INS_FCMOVNE: case X86_INS_FCMOVB: case X86_INS_FCMOVNB: case X86_INS_FCMOVBE: case X86_INS_FCMOVNBE:
+		case X86_INS_FCMOVU: case X86_INS_FCMOVNU:
+			e.line("if (" + condExpr(id) + ") ST(c, 0) = ST(c, " + std::to_string(sti(op(x.op_count - 1))) + ");");
+			break;
+		case X86_INS_XLATB: e.line("eax = (eax & 0xffffff00u) | G8(ebx + (eax & 0xffu));"); break;
 		case X86_INS_FPREM: case X86_INS_FPREM1:
 			e.line(id == X86_INS_FPREM ? "ST(c, 0) = fmod(ST(c, 0), ST(c, 1)); c->fcc &= ~0x0400;" : "ST(c, 0) = remainder(ST(c, 0), ST(c, 1)); c->fcc &= ~0x0400;");
 			break;
@@ -1339,6 +1374,19 @@ struct Gen
 			else e.line("S16(" + e.ea(op(0)) + ", fstatus(c));");
 			break;
 		case X86_INS_FNSTCW: e.line("S16(" + e.ea(op(0)) + ", c->fcw);"); break;
+		case X86_INS_STMXCSR: e.line("S32(" + e.ea(op(0)) + ", 0x1f80u);"); break;   // SSE rounding / masks: the defaults
+		case X86_INS_LDMXCSR: break;
+		// x87 environment (28 bytes) / full state (+ 8 x 80-bit registers, 108 bytes)
+		case X86_INS_FNSTENV: case X86_INS_FNSAVE:
+			e.line("{ uint32_t m = " + e.ea(op(0)) + "; S32(m, c->fcw); S32(m + 4, fstatus(c)); S32(m + 8, 0); for (int k = 12; k < 28; k += 4) S32(m + k, 0);");
+			if (id == X86_INS_FNSAVE) e.line("for (int k = 0; k < 8; k++) stf80(m + 28 + 10 * k, ST(c, k)); c->fcw = 0x37f; c->fcc = 0; c->top = 0;");
+			e.line("}");
+			break;
+		case X86_INS_FLDENV: case X86_INS_FRSTOR:
+			e.line("{ uint32_t m = " + e.ea(op(0)) + "; c->fcw = (uint16_t)G32(m); uint32_t sw = G32(m + 4); c->fcc = (uint16_t)(sw & 0x4700); c->top = (sw >> 11) & 7;");
+			if (id == X86_INS_FRSTOR) e.line("for (int k = 0; k < 8; k++) ST(c, k) = ldf80(m + 28 + 10 * k);");
+			e.line("}");
+			break;
 		case X86_INS_FLDCW: e.line("c->fcw = G16(" + e.ea(op(0)) + ");"); break;
 		case X86_INS_FNINIT: e.line("c->fcw = 0x37f; c->fcc = 0; c->top = 0;"); break;
 		case X86_INS_FINCSTP: e.line("c->top = (c->top + 1) & 7;"); break;

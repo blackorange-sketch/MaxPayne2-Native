@@ -60,6 +60,8 @@ for form in ["ebx", "cl", "cx", "dword [0x2000100]", "byte [0x2000100]"]:
     T(f"imul {form}", f"imul {form}", 0x01, 1)
 T("imul 2op", "imul eax, ebx\nimul ecx, [0x2000100]", 0x01, 1)
 T("imul 3op", "imul eax, ebx, 12345\nimul ecx, edx, -7", 0x01, 1)
+T("rcl / rcr", "stc\nrcr ebx, 1\nrcl eax, 1\nclc\nrcr ecx, 1\nrcl dx, 1\nrcr byte [0x2000100], 1", 0x01, 1)
+T("xlatb", "mov ebx, 0x2000100\nmov eax, 5\nxlatb\nmov ecx, eax", 0x01, 1)
 T("imul 16-bit", "imul cx, ax\nimul dx, [0x2000100]\nimul bx, si, 300\nimul di, bp, -5", 0x01, 1)
 T("div", "or ebx, 1\nxor edx, edx\ndiv ebx", 0x00, 0)
 T("div small", "or ebx, 0x10000\nand edx, 0xff\ndiv ebx", 0x00, 0)
