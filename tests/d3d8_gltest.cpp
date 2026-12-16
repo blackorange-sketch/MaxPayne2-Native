@@ -165,6 +165,33 @@ int main(int argc, char** argv)
 		backend::draw(d);
 		save("4_sm11_shaders");
 	}
+	// 5. like the menu text: FVF XYZ|NORMAL|DIFFUSE|TEX1 from a vertex / index buffer, DXT3 texture modulated by the
+	// diffuse colour, alpha blended, depth test ALWAYS, no culling
+	{
+		setDefaults();
+		backend::clear(0, 0, 3, 0xff202020, 1.f, 0);
+		// DXT3 8x4: left block opaque white, right block alpha 0x8 grey-ish red
+		uint8_t dxt[32] = {};
+		for (int i = 0; i < 8; i++) dxt[i] = 0xff;
+		dxt[8] = 0xff; dxt[9] = 0xff; dxt[10] = 0xff; dxt[11] = 0xff;
+		for (int i = 0; i < 8; i++) dxt[16 + i] = 0x88;
+		dxt[24] = 0x00; dxt[25] = 0xf8; dxt[26] = 0x00; dxt[27] = 0xf8;
+		st.tex[0] = texture(8, 4, FMT_DXT3, dxt, sizeof dxt);
+		struct V { float x, y, z, nx, ny, nz; uint32_t c; float u, v; };
+		V q[4] = {{-0.9f, 0.5f, 0.5f, 0, 0, -1, 0xff40ff40, 0, 0}, {0.9f, 0.5f, 0.5f, 0, 0, -1, 0xff40ff40, 1, 0}, {-0.9f, -0.5f, 0.5f, 0, 0, -1, 0xffffffff, 0, 1}, {0.9f, -0.5f, 0.5f, 0, 0, -1, 0xffffffff, 1, 1}};
+		Obj* vb = mk(VB); vb->size = sizeof q; vb->data = guestCopy(q, sizeof q); vb->usage = 0x208; vb->version = 1;
+		uint16_t idx[6] = {0, 1, 2, 2, 1, 3};
+		Obj* ib = mk(IB); ib->size = sizeof idx; ib->data = guestCopy(idx, sizeof idx); ib->fmt = FMT_INDEX16; ib->version = 1;
+		st.streams[0].vb = vb; st.streams[0].stride = sizeof(V); st.indices = ib; st.baseVertex = 0;
+		st.vs = 0x152;
+		st.tss[0][TSS_COLOROP] = 4; st.tss[0][TSS_COLORARG1] = 2; st.tss[0][TSS_COLORARG2] = 0;
+		st.tss[0][TSS_ALPHAOP] = 4; st.tss[0][TSS_ALPHAARG1] = 2; st.tss[0][TSS_ALPHAARG2] = 0;
+		st.rs[RS_ALPHABLENDENABLE] = 1; st.rs[RS_SRCBLEND] = 5; st.rs[RS_DESTBLEND] = 6;
+		st.rs[RS_ZENABLE] = 1; st.rs[RS_ZFUNC] = 8; st.rs[RS_CULLMODE] = 1; st.rs[RS_LIGHTING] = 0;
+		DrawCall d; d.prim = 4; d.count = 2; d.indexed = true; d.minIndex = 0; d.numVertices = 4; d.start = 0;
+		backend::draw(d);
+		save("5_menu_text_like");
+	}
 	printf("GL error at the end: 0x%x\n", glGetError());
 	return 0;
 }

@@ -956,7 +956,8 @@ void init()
 	glGenBuffers(16, streamVbo);
 	glGenBuffers(1, &streamIbo);
 	ready = true;
-	log("gles: renderer ready (S3TC %s, GLES 3.2 %s)", s3tc ? "on the GPU" : "decoded on the CPU", gles32 ? "yes" : "no");
+	log("gles: renderer ready (S3TC %s [s3tc %d, dxt1 %d], GLES 3.2 %s)", s3tc ? "on the GPU" : "decoded on the CPU",
+		glctx::hasExt("GL_EXT_texture_compression_s3tc"), glctx::hasExt("GL_EXT_texture_compression_dxt1"), gles32 ? "yes" : "no");
 	if (st.backW) resize(st.backW, st.backH);
 }
 

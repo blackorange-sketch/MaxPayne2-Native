@@ -785,6 +785,32 @@ static void dumpDraw(const DrawCall& d)
 		st.rs[RS_ALPHABLENDENABLE], st.rs[RS_SRCBLEND], st.rs[RS_DESTBLEND], st.rs[RS_ALPHATESTENABLE], st.rs[RS_ALPHAREF],
 		st.rs[RS_ZENABLE], st.rs[RS_ZFUNC], st.rs[RS_CULLMODE], st.rs[RS_TEXTUREFACTOR],
 		st.renderTarget && !st.renderTarget->isBackBuffer ? fmt("%ux%u", st.renderTarget->w, st.renderTarget->h).c_str() : "back", st.rs[RS_LIGHTING] ? " lit" : "");
+	// indexed geometry from buffers (FVF): the first three vertices, their colour and where they land on screen
+	if (d.indexed && !d.upVerts && !(st.vs & 1) && st.indices && st.streams[0].vb)
+	{
+		Obj* vb = st.streams[0].vb;
+		uint32_t stride = st.streams[0].stride, fvf = st.vs;
+		uint32_t colOff = 12 + ((fvf & 0x10) ? 12 : 0) + ((fvf & 0x20) ? 4 : 0);
+		const float* W = st.transform[10]; const float* V = st.transform[0]; const float* P = st.transform[1];
+		log("    world %.3g %.3g %.3g %.3g | %.3g %.3g %.3g | view diag %.3g %.3g %.3g t %.3g %.3g %.3g | proj %.3g %.3g %.3g %.3g %.3g | fog %u clip %u vp %u %u %u %u",
+			W[0], W[5], W[10], W[15], W[12], W[13], W[14], V[0], V[5], V[10], V[12], V[13], V[14], P[0], P[5], P[10], P[11], P[14],
+			st.rs[RS_FOGENABLE], st.rs[136], st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
+		for (uint32_t k = 0; k < 3; k++)
+		{
+			uint32_t isz = st.indices->fmt == FMT_INDEX32 ? 4 : 2;
+			uint32_t ia = st.indices->data + (d.start + k) * isz;
+			uint32_t idx = isz == 4 ? guest::load<uint32_t>(ia) : guest::load<uint16_t>(ia);
+			uint32_t va = vb->data + (st.baseVertex + idx) * stride;
+			if ((st.baseVertex + idx + 1) * stride > vb->size) break;
+			const float* p = (const float*)guest::host(va);
+			float in[4] = {p[0], p[1], p[2], 1}, w[4], v[4], c[4];
+			auto xf = [](const float* a, const float* m, float* o) { for (int j = 0; j < 4; j++) o[j] = a[0] * m[j] + a[1] * m[4 + j] + a[2] * m[8 + j] + a[3] * m[12 + j]; };
+			xf(in, W, w); xf(w, V, v); xf(v, P, c);
+			uint32_t col = (fvf & 0x40) ? guest::load<uint32_t>(va + colOff) : 0xffffffff;
+			const float* uv = (const float*)guest::host(va + colOff + ((fvf & 0x40) ? 4 : 0) + ((fvf & 0x80) ? 4 : 0));
+			log("    v%u (index %u): %.2f %.2f %.2f -> clip %.3f %.3f %.3f w %.3f | diffuse %08x | uv %.3f %.3f", k, idx, p[0], p[1], p[2], c[0], c[1], c[2], c[3], col, uv[0], uv[1]);
+		}
+	}
 	// the first vertices of drawn-from-memory geometry: positions, colour
 	if (d.upVerts && d.upStride >= 16)
 		for (int i = 0; i < 2; i++)
