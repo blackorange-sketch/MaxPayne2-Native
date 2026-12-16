@@ -8,6 +8,9 @@
 #include <mutex>
 #include <string>
 
+#include <android/native_window_jni.h>
+
+#include "gles_ctx.h"
 #include "launch.h"
 #include "rt.h"
 #include "user32.h"
@@ -62,3 +65,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_mp2native_GameActivity_nativePollL
 	}
 	return env->NewStringUTF(out.c_str());
 }
+
+// the SurfaceView's surface: created / changed (a window) or destroyed (null; returns once the renderer let go)
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeSurface(JNIEnv* env, jclass, jobject surface)
+{
+	static ANativeWindow* win = nullptr;
+	ANativeWindow* w = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+	glctx::setWindow(w);
+	if (win) ANativeWindow_release(win);   // the renderer holds its own reference while it uses a window
+	win = w;   // (the same window again: fromSurface took one more reference, the release above balances it)
+}
+extern "C" JNIEXPORT jlong JNICALL Java_org_mp2native_GameActivity_nativeFramesShown(JNIEnv*, jclass) { return (jlong)glctx::framesShown(); }
