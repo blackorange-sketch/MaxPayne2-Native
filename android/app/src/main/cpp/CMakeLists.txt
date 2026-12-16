@@ -15,7 +15,7 @@ add_library(mp2native SHARED ${RUNTIME_SRC} ${LIFTED_SRC})
 target_include_directories(mp2native PRIVATE ${RT} ${LIFTED_DIR})
 # MP2_TRACE: per-thread ring of the last guest functions, printed with fatal errors (bring-up)
 target_compile_definitions(mp2native PRIVATE MP2_TRACE=1)
-target_compile_options(mp2native PRIVATE -O2 -fno-strict-aliasing -w -fno-emulated-tls)
+target_compile_options(mp2native PRIVATE -O2 -fno-strict-aliasing -w -fno-emulated-tls -ftls-model=initial-exec)
 target_link_libraries(mp2native android log aaudio EGL GLESv3)
 # Bink movies: FFmpeg's Bink decoders (tools/build_ffmpeg.sh, built in CI); without them movies are skipped
 if(FFMPEG_DIR AND EXISTS ${FFMPEG_DIR}/lib/libavcodec.a)

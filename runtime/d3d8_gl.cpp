@@ -400,13 +400,13 @@ void applyDeclConstants(const std::vector<uint32_t>& decl)
 struct Prog
 {
 	GLuint id = 0;
-	std::unordered_map<std::string, GLint> locs;
+	// uniform locations by the (literal) name's address: no string hashing per draw
+	std::vector<std::pair<const char*, GLint>> locs;
 	GLint loc(const char* n)
 	{
-		auto it = locs.find(n);
-		if (it != locs.end()) return it->second;
+		for (auto& e : locs) if (e.first == n) return e.second;
 		GLint l = glGetUniformLocation(id, n);
-		locs[n] = l;
+		locs.push_back({n, l});
 		return l;
 	}
 };
@@ -700,7 +700,45 @@ std::string ffPixel(std::string& key)
 	return g;
 }
 
+// what the shader generators read, hashed (FNV-1a over the state words): finding the program for a draw
+// should not rebuild GLSL text. Render states that only feed uniforms or the fixed pipeline are masked out.
+static uint64_t stateHash(const Layout& L, Shader* vsh, Shader* psh)
+{
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+	for (auto& e : L.elems) mix((uint64_t)e.stream << 48 ^ (uint64_t)e.offset << 32 ^ (uint64_t)e.type << 16 ^ (uint64_t)e.reg);
+	mix(L.rhw); mix((uint64_t)L.blendWeights); mix(L.blendIndices); mix(L.regs); mix(L.bgra);
+	for (int i = 0; i < 8; i++) mix((uint64_t)L.texDims[i] << 8 ^ (uint64_t)texKindOf(i));
+	mix((uintptr_t)vsh); mix((uintptr_t)psh);
+	for (int i = 0; i < 8; i++) for (int k = 0; k < 32; k++) mix(st.tss[i][k]);
+	static bool uniformOnly[256] = {};
+	static bool init = false;
+	if (!init)
+	{
+		init = true;
+		// z / stencil / blend / cull / fill: pipeline state; fog parameters, alpha ref, texture factor, ambient: uniforms
+		for (int r : {7, 8, 14, 19, 20, 22, 23, 24, 27, 34, 36, 37, 38, 52, 53, 54, 55, 56, 57, 58, 59, 60, 139, 168, 47, 154})
+			uniformOnly[r] = true;
+	}
+	for (int r = 0; r < 256; r++) if (!uniformOnly[r]) mix(st.rs[r]);
+	for (auto& [idx, li] : st.lights) if (li.enabled) mix((uint64_t)idx << 32 ^ li.d[0]);
+	return h;
+}
+
+Prog* programForSlow(const Layout& L, Shader* vsh, Shader* psh);
 Prog* programFor(const Layout& L, Shader* vsh, Shader* psh)
+{
+	static std::unordered_map<uint64_t, Prog*> memo;
+	uint64_t h = stateHash(L, vsh, psh);
+	auto it = memo.find(h);
+	if (it != memo.end()) return it->second;
+	Prog* p = programForSlow(L, vsh, psh);
+	if (memo.size() > 8192) memo.clear();
+	memo[h] = p;
+	return p;
+}
+
+Prog* programForSlow(const Layout& L, Shader* vsh, Shader* psh)
 {
 	std::string vkey, fkey, vsrc, fsrc;
 	sm1::Context cx;
