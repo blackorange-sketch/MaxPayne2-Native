@@ -20,6 +20,7 @@ extern thread_local uint32_t mp2_ring_pos;
 #endif
 
 void mp2_hook_after(CPU* c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t ecx);
+void mp2_native(CPU* c, int which);   // MSVCR71 functions done natively (lift.cpp: natives)
 bool mp2_gate(CPU* c, uint32_t fn);   // MP2_GATES: true = skip this call
 
 // ---- MMX (mm registers live in CPU::mm; the x87 aliasing is not modelled, EMMS is a no-op)

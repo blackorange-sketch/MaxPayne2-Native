@@ -134,10 +134,16 @@ static std::string pcName(uintptr_t pc)
 			return n;
 		}
 	}
+	bool ours = dladdr((void*)pc, &di) && di.dli_fname && strstr(di.dli_fname, "mp2native");
+	if (!ours)
+	{
+		if (di.dli_fname) { const char* f = strrchr(di.dli_fname, '/'); return std::string("in ") + (f ? f + 1 : di.dli_fname); }
+		return "?";
+	}
+	// the nearest lifted function below, if close (lifted bodies are rarely over 256 KB of code)
 	auto it = std::upper_bound(fns.begin(), fns.end(), std::make_pair(pc, 0xffffffffu));
-	if (it != fns.begin()) { --it; char b[24]; snprintf(b, sizeof b, "g%08x", it->second); return b; }
-	if (dladdr((void*)pc, &di) && di.dli_fname) { const char* f = strrchr(di.dli_fname, '/'); return std::string("in ") + (f ? f + 1 : di.dli_fname); }
-	return "?";
+	if (it != fns.begin() && pc - (--it)->first < 0x40000) { char b[24]; snprintf(b, sizeof b, "g%08x", it->second); return b; }
+	return "mp2native (static)";
 }
 static void cpuSamplesDump()
 {
@@ -698,4 +704,46 @@ bool verbose() { static bool v = getenv("MP2_VERBOSE") || access("/sdcard/mp2_ve
 }
 // MP2_GATES / MP2_HOOKS (lift.cpp): none yet for this game
 bool mp2_gate(CPU*, uint32_t) { return false; }
+
+// MSVCR71 tolower / toupper / _stricmp / _strnicmp natively (cdecl: arguments above the return address, the callee
+// pops only the return address). Letters: ASCII and Windows-1251 Cyrillic.
+static inline uint32_t low1251(uint32_t ch)
+{
+	if (ch - 'A' < 26u) return ch + 32;
+	if (ch - 0xc0u < 32u) return ch + 32;
+	if (ch == 0xa8) return 0xb8;
+	return ch;
+}
+static inline uint32_t up1251(uint32_t ch)
+{
+	if (ch - 'a' < 26u) return ch - 32;
+	if (ch - 0xe0u < 32u) return ch - 32;
+	if (ch == 0xb8) return 0xa8;
+	return ch;
+}
+void mp2_native(CPU* c, int which)
+{
+	uint32_t sp = c->r[4];
+	uint32_t a0 = guest::load<uint32_t>(sp + 4), a1 = guest::load<uint32_t>(sp + 8);
+	switch (which)
+	{
+	case 1: c->r[0] = a0 < 256 ? low1251(a0) : a0; break;
+	case 2: c->r[0] = a0 < 256 ? up1251(a0) : a0; break;
+	case 3: case 4:
+	{
+		uint32_t n = which == 4 ? guest::load<uint32_t>(sp + 12) : 0xffffffffu;
+		const uint8_t* p = guest::host(a0); const uint8_t* q = guest::host(a1);
+		int r = 0;
+		for (uint32_t i = 0; i < n; i++)
+		{
+			uint32_t x = low1251(p[i]), y = low1251(q[i]);
+			if (x != y) { r = x < y ? -1 : 1; break; }
+			if (!x) break;
+		}
+		c->r[0] = (uint32_t)r;
+		break;
+	}
+	}
+	c->r[4] = sp + 4;
+}
 void mp2_hook_after(CPU*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}

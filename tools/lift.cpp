@@ -387,6 +387,22 @@ unsigned entryFlagNeed(uint32_t t)
 
 
 // ---- MP2_HOOKS: functions whose wrapper calls mp2_hook_after (never inlined) -------------------------------
+// hot MSVCR71 C-library functions done natively (case-insensitive compares and tolower burn most of the database
+// load: every character goes through the locale and _getptd). Prelinked addresses (msvcr71 at 0x600000);
+// MP2_NO_NATIVE turns it off. Never inlined.
+int nativeOf(uint32_t entry)
+{
+	static const std::map<uint32_t, int> natives = [] {
+		std::map<uint32_t, int> n;
+		if (!getenv("MP2_NO_NATIVE"))
+			n = {{0x00612396u, 1}, {0x006122c6u, 1}, {0x006149d4u, 2}, {0x00614903u, 2},   // tolower _tolower toupper _toupper
+				{0x006105dcu, 3}, {0x0060b958u, 3}, {0x00610724u, 4}, {0x0062529fu, 4}, {0x00624deau, 4}};   // _stricmp _mbsicmp _strnicmp _mbsnicmp _mbsnbicmp
+		return n;
+	}();
+	auto it = natives.find(entry);
+	return it == natives.end() ? 0 : it->second;
+}
+
 const std::set<uint32_t>& hookSet()
 {
 	static const std::set<uint32_t> h = [] {
@@ -409,7 +425,7 @@ const Leaf* leafBody(uint32_t t)
 	static std::map<uint32_t, std::unique_ptr<Leaf>> cache;
 	if (auto it = cache.find(t); it != cache.end()) return it->second.get();
 	std::unique_ptr<Leaf> lf;
-	if (gReader && !hookSet().count(t) && !getenv("MP2_NO_INLINE"))
+	if (gReader && !hookSet().count(t) && !nativeOf(t) && !getenv("MP2_NO_INLINE"))
 	{
 		auto cand = std::make_unique<Leaf>();
 		cs_insn* insn = cs_malloc(cs);
@@ -2286,6 +2302,12 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 			}
 		return g;
 	}();
+	if (int nv = nativeOf(entry))
+	{
+		res.code = fmt("void f_%08x(CPU* c) { mp2_native(c, %d); }\n", entry, nv);
+		res.unsupported.clear();
+		return res;
+	}
 	// hookSet() also lists the gates (neither is inlined); a gate is not a hook
 	auto gate = gates.find(entry);
 	bool gated = gate != gates.end();

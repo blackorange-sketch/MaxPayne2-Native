@@ -161,8 +161,10 @@ public class GameActivity extends Activity {
         DisplayMetrics dm = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(dm);
         int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
+        // always an explicit resolution: the game falls back to 640x480 when its saved one is not offered
         int scale = getIntent().getIntExtra("scale", 100);
         if (scale > 0) nativeSettings((w * scale / 100) & ~7, (h * scale / 100) & ~7);
+        else nativeSettings(1920, 1080);
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(padTick);
         handler.post(new Runnable() {
