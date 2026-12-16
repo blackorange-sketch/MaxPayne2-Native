@@ -1,5 +1,8 @@
 // Start-up shared by the PC runner and the Android app: maps the modules, creates the main guest thread, runs the
 // DLL entry points and then MaxPayne2.exe's entry point (WinMainCRTStartup in the lifted code).
+#include <unwind.h>
+#include <dlfcn.h>
+#include <cxxabi.h>
 #include "launch.h"
 
 #include <csignal>
@@ -48,12 +51,43 @@ void installAltStack()
 	if (ss.ss_sp) sigaltstack(&ss, nullptr);
 }
 
+// the host call stack (runtime / libc / driver frames), symbolised where the symbol is exported
+struct BtState { uintptr_t pcs[32]; int n; };
+static _Unwind_Reason_Code btStep(struct _Unwind_Context* ctx, void* arg)
+{
+	auto* s = (BtState*)arg;
+	uintptr_t pc = _Unwind_GetIP(ctx);
+	if (pc && s->n < 32) s->pcs[s->n++] = pc;
+	return s->n < 32 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+static void hostBacktrace()
+{
+	BtState st{{}, 0};
+	_Unwind_Backtrace(btStep, &st);
+	for (int i = 0; i < st.n; i++)
+	{
+		Dl_info di{};
+		const char* lib = "?"; const char* sym = "";
+		uintptr_t off = 0;
+		if (dladdr((void*)st.pcs[i], &di))
+		{
+			if (di.dli_fname) { lib = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname; off = st.pcs[i] - (uintptr_t)di.dli_fbase; }
+			if (di.dli_sname) sym = di.dli_sname;
+		}
+		int dst = 0;
+		char* dm = *sym ? abi::__cxa_demangle(sym, nullptr, nullptr, &dst) : nullptr;
+		log("  host #%d %s+0x%lx %s", i, lib, (unsigned long)off, dm ? dm : sym);
+		free(dm);
+	}
+}
+
 static void onOtherSignal(int sig)
 {
 	char buf[160];
 	snprintf(buf, sizeof buf, "FATAL: signal %d (%s) in the runtime\n", sig, sig == SIGABRT ? "abort: e.g. an uncaught host exception" : sig == SIGFPE ? "arithmetic" : "illegal instruction");
 	write(2, buf, strlen(buf));
 	if (!config.logFile.empty()) log("%s", buf);
+	hostBacktrace();
 	traceDump();
 	_exit(73);
 }

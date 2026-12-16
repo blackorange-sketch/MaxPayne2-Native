@@ -746,7 +746,14 @@ static void openFile(CPU* c, const std::string& winPath, uint32_t access, uint32
 		if (verbose() && opened++ < 300) log("open ok: '%s' -> %s%s acc=%08x disp=%u fd=%d", winPath.c_str(), hp.c_str(), isDir ? " (dir)" : "", access, disp, fd);
 	}
 	auto* f = new FileObj{fd, hp, isDir};
-	if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (64 << 20))
+	// (outside the cached game folder: only small files; a big one is read on demand and logged, since the game may
+	// open it again and again, e.g. level state in the data folder)
+	if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > (1 << 20))
+	{
+		static std::map<std::string, int> big;
+		if (big.size() < 40 && big[hp]++ == 0) log("open: '%s' is %lld KiB, read on demand", hp.c_str(), (long long)st.st_size / 1024);
+	}
+	if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (1 << 20))
 	{
 		auto t0 = std::chrono::steady_clock::now();
 		auto buf = std::make_shared<std::vector<uint8_t>>((size_t)st.st_size);
