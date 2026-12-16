@@ -51,12 +51,12 @@ void log(const char* f, ...)
 	if (logHook) logHook(buf);
 }
 
-#ifdef MP2_TRACE
 }
 thread_local uint32_t mp2_ring[256];
 thread_local uint32_t mp2_ring_ra[256];
 thread_local uint32_t mp2_ring_pos;
 namespace rt {
+#ifdef MP2_TRACE
 static struct { uint32_t* ring; uint32_t* pos; uint32_t tid; uint32_t* ra; int ostid; } rings[32];
 static std::atomic<int> ringCount{0};
 static void profLoop();

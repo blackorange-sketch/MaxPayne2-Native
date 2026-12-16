@@ -11,10 +11,7 @@
 
 // Call tracing: a per-thread ring of the last function entries, dumped on fatal errors (build with -DMP2_TRACE).
 #ifdef MP2_TRACE
-extern thread_local uint32_t mp2_ring[256];
-extern thread_local uint32_t mp2_ring_ra[256];
-extern thread_local uint32_t mp2_ring_pos;
-#define TRACE_FN(a) do { uint32_t i_ = mp2_ring_pos++ & 255; mp2_ring[i_] = (a); mp2_ring_ra[i_] = G32(c->r[4]); } while (0)
+#define TRACE_FN(a) do { uint32_t i_ = (*c->tr_pos)++ & 255; c->tr_ring[i_] = (a); c->tr_ra[i_] = G32(c->r[4]); } while (0)
 #else
 #define TRACE_FN(a) ((void)0)
 #endif

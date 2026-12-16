@@ -20,6 +20,10 @@ struct X128
 	};
 };
 
+extern thread_local uint32_t mp2_ring[256];
+extern thread_local uint32_t mp2_ring_ra[256];
+extern thread_local uint32_t mp2_ring_pos;
+
 struct CPU
 {
 	uint32_t r[8];      // eax ecx edx ebx esp ebp esi edi
@@ -33,8 +37,13 @@ struct CPU
 	uint16_t fcc = 0;   // condition codes C0..C3 in their status-word positions (bits 8, 9, 10, 14)
 	uint32_t mxcsr = 0x1f80;
 	uint8_t t_cf = 0, t_pf = 0, t_af = 0, t_zf = 0, t_sf = 0, t_of = 0;   // flags handed over by tail jumps (see lift.cpp)
-	CPU() : r{}, fsbase(0), df(0), xmm{}, st{} {}
+	// the creating thread's ring of entered functions (trace): reached through here, since every lifted function
+	// writes it and a thread_local access from a dlopen'd library is a call into the dynamic linker
+	uint32_t* tr_ring; uint32_t* tr_ra; uint32_t* tr_pos;
+	CPU();
 };
+
+inline CPU::CPU() : r{}, fsbase(0), df(0), xmm{}, st{}, tr_ring(mp2_ring), tr_ra(mp2_ring_ra), tr_pos(&mp2_ring_pos) {}
 
 enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 
