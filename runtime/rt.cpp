@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <cxxabi.h>
 #include <ucontext.h>
 #include <cstring>
@@ -114,7 +115,24 @@ void startCpuSampler(uint32_t tid)
 	its.it_interval.tv_nsec = its.it_value.tv_nsec = 1000000;
 	timer_settime(t, 0, &its, nullptr);
 }
-static std::string pcName(uintptr_t pc)
+// loaded libraries (dl_iterate_phdr: safe at any time, unlike dladdr on foreign addresses, which crashed here)
+struct Mod { uintptr_t lo, hi; std::string name; };
+static int addMod(struct dl_phdr_info* info, size_t, void* data)
+{
+	auto* v = (std::vector<Mod>*)data;
+	const char* n = info->dlpi_name && *info->dlpi_name ? info->dlpi_name : "?";
+	const char* sl = strrchr(n, '/');
+	std::string name = sl ? sl + 1 : n;
+	for (char& ch : name) if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) ch = '?';
+	for (int i = 0; i < info->dlpi_phnum; i++)
+		if (info->dlpi_phdr[i].p_type == PT_LOAD && (info->dlpi_phdr[i].p_flags & PF_X))
+		{
+			uintptr_t lo = info->dlpi_addr + info->dlpi_phdr[i].p_vaddr;
+			v->push_back({lo, lo + info->dlpi_phdr[i].p_memsz, name});
+		}
+	return 0;
+}
+static std::string pcName(uintptr_t pc, const std::vector<Mod>& mods)
 {
 	static std::vector<std::pair<uintptr_t, uint32_t>> fns;   // host address of each lifted function -> guest address
 	if (fns.empty())
@@ -122,31 +140,23 @@ static std::string pcName(uintptr_t pc)
 		for (unsigned i = 0; i < lifted_count; i++) fns.push_back({(uintptr_t)lifted_table[i].fn, lifted_table[i].addr});
 		std::sort(fns.begin(), fns.end());
 	}
+	const Mod* m = nullptr;
+	for (auto& x : mods) if (pc >= x.lo && pc < x.hi) { m = &x; break; }
+	if (!m) return "?";
+	if (m->name.find("mp2native") == std::string::npos && m->name.find("mp2run") == std::string::npos) return "in " + m->name;
+	// our own code: exported runtime symbols by dladdr, else the nearest lifted function below
 	Dl_info di;
 	if (dladdr((void*)pc, &di) && di.dli_sname && di.dli_saddr)
 	{
-		// an exported symbol near: runtime and libc code (lifted functions are not exported)
 		std::string n = di.dli_sname;
 		if (n.find("lifted") == std::string::npos && n.rfind("f_", 0) != 0)
 		{
 			int st = 0;
 			if (char* d = abi::__cxa_demangle(n.c_str(), nullptr, nullptr, &st)) { n = d; free(d); size_t p = n.find('('); if (p != std::string::npos) n.resize(p); }
+			if (n.size() > 60) n.resize(60);
 			return n;
 		}
 	}
-	bool ours = dladdr((void*)pc, &di) && di.dli_fname && strstr(di.dli_fname, "mp2native");
-	if (!ours)
-	{
-		if (di.dli_fname && *di.dli_fname)
-		{
-			const char* f = strrchr(di.dli_fname, '/');
-			std::string n = f ? f + 1 : di.dli_fname;
-			for (char& ch : n) if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) ch = '?';
-			return "in " + n;
-		}
-		return "?";
-	}
-	// the nearest lifted function below, if close (lifted bodies are rarely over 256 KB of code)
 	auto it = std::upper_bound(fns.begin(), fns.end(), std::make_pair(pc, 0xffffffffu));
 	if (it != fns.begin() && pc - (--it)->first < 0x40000) { char b[24]; snprintf(b, sizeof b, "g%08x", it->second); return b; }
 	return "mp2native (static)";
@@ -155,8 +165,10 @@ static void cpuSamplesDump()
 {
 	uint32_t n = std::min<uint32_t>(sampleIdx.load(), kSamples);
 	if (!n) return;
+	std::vector<Mod> mods;
+	dl_iterate_phdr(addMod, &mods);
 	std::map<uint32_t, std::map<std::string, uint32_t>> by;
-	for (uint32_t i = 0; i < n; i++) by[sampleTid[i]][pcName(samplePc[i])]++;
+	for (uint32_t i = 0; i < n; i++) by[sampleTid[i]][pcName(samplePc[i], mods)]++;
 	for (auto& t : by)
 	{
 		std::vector<std::pair<uint32_t, std::string>> v;
