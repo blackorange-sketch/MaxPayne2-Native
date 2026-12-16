@@ -263,7 +263,10 @@ IMP_STD(K, GetFileAttributesA, 1)
 {
 	struct stat st;
 	std::string w = gstr(ARG(0)), hp = hostPath(w);
-	if (stat(hp.c_str(), &st))
+	bool isDir = false;
+	int ex = fsc::exists(hp, isDir);
+	if (ex == 1) { SET(isDir ? 0x10 : 0x80); return; }
+	if (ex == 0 || stat(hp.c_str(), &st))
 	{
 		static int misses = 0;
 		if (misses++ < 60) log("GetFileAttributesA: no '%s' -> '%s'", ansiToUtf8(w).c_str(), hp.c_str());
@@ -274,13 +277,17 @@ IMP_STD(K, GetFileAttributesA, 1)
 IMP_STD(K, GetFileAttributesW, 1)
 {
 	struct stat st;
-	if (stat(hostPath(utf16to8(gwstr(ARG(0)))).c_str(), &st)) { setLastError(2); SET(0xffffffffu); return; }
+	std::string hp = hostPath(utf16to8(gwstr(ARG(0))));
+	bool isDir = false;
+	int ex = fsc::exists(hp, isDir);
+	if (ex == 1) { SET(isDir ? 0x10 : 0x80); return; }
+	if (ex == 0 || stat(hp.c_str(), &st)) { setLastError(2); SET(0xffffffffu); return; }
 	SET(S_ISDIR(st.st_mode) ? 0x10 : 0x80);
 }
 IMP_STD(K, SetFileAttributesA, 2) { SET(1); }
 IMP_STD(K, SetFileAttributesW, 2) { SET(1); }
-IMP_STD(K, CreateDirectoryA, 2) { SET(mkdir(hostPath(gstr(ARG(0))).c_str(), 0777) == 0); }
-IMP_STD(K, MoveFileA, 2) { SET(rename(hostPath(gstr(ARG(0))).c_str(), hostPath(gstr(ARG(1))).c_str()) == 0); }
+IMP_STD(K, CreateDirectoryA, 2) { std::string h = hostPath(gstr(ARG(0))); fsc::changed(h); SET(mkdir(h.c_str(), 0777) == 0); }
+IMP_STD(K, MoveFileA, 2) { std::string a = hostPath(gstr(ARG(0))), b = hostPath(gstr(ARG(1))); fsc::changed(a); fsc::changed(b); SET(rename(a.c_str(), b.c_str()) == 0); }
 IMP_STD(K, SetCurrentDirectoryA, 1)
 {
 	bool ok = setCurrentDir(gstr(ARG(0)));

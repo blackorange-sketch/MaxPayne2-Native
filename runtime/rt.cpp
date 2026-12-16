@@ -110,6 +110,9 @@ void profDump()
 	profHist.clear();
 	uint64_t opens, openBytes, reads, us;
 	ioSummary(opens, openBytes, reads, us);
+	uint64_t ch, cl, cd, cb;
+	fsc::stats(ch, cl, cd, cb);
+	log("IO file cache: %llu hits, %llu loads, %llu MiB held, %llu directories read", (unsigned long long)ch, (unsigned long long)cl, (unsigned long long)(cb >> 20), (unsigned long long)cd);
 	log("IO opens %llu (%llu MiB read whole), ReadFile calls %llu, time in reads %llu ms", (unsigned long long)opens, (unsigned long long)(openBytes >> 20), (unsigned long long)reads, (unsigned long long)(us / 1000));
 }
 void traceDump()
@@ -371,6 +374,13 @@ std::string resolveCI(const std::string& root, const std::string& rel)
 		if (part.empty() || part == ".") continue;
 		if (part == "..") { size_t k = cur.rfind('/'); if (k != std::string::npos && k > root.size() - 1) cur = cur.substr(0, k); continue; }
 		std::string direct = cur + "/" + part;
+		if (root == config.gameRoot)
+		{
+			// the game folder: from the directory index (no stat / readdir per component)
+			std::string actual; bool isDir;
+			cur = fsc::child(cur, part, actual, isDir) ? cur + "/" + actual : direct;
+			continue;
+		}
 		struct stat st;
 		if (stat(direct.c_str(), &st) == 0) { cur = direct; continue; }
 		DIR* d = opendir(cur.c_str());
@@ -387,6 +397,7 @@ std::string resolveCI(const std::string& root, const std::string& rel)
 	return cur;
 }
 }
+std::string foldName(const std::string& s) { return lowerStr(s); }
 
 const char* const kGameDir = "max payne 2";   // C:\Max Payne 2 = the game folder on the phone
 // the guest's current directory (Windows path without a trailing backslash); the game changes it while it looks for

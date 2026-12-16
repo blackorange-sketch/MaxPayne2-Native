@@ -102,7 +102,9 @@ struct ThreadObj : Waitable
 
 // read-only files up to 64 MiB are read whole at open and served from memory: the phone's shared storage (FUSE)
 // is slow for the many small reads of the game's stdio
-struct FileObj { int fd; std::string path; bool dir = false; std::vector<uint8_t> mem; bool cached = false; int64_t pos = 0; };
+// fd -2: a file of the game folder served wholly from fscache (no descriptor at all)
+struct FileObj { int fd; std::string path; bool dir = false; std::shared_ptr<const std::vector<uint8_t>> mem; bool cached = false; int64_t pos = 0; struct stat st{}; };
+static int fileStat(FileObj* f, struct stat* st) { if (f->fd == -2) { *st = f->st; return 0; } return fstat(f->fd, st); }
 struct FindObj { std::vector<std::string> names; size_t pos = 0; std::string dirHost; };
 
 uint32_t lastErrorAddr() { return thisThread().teb + 0x34; }
@@ -714,7 +716,25 @@ static void openFile(CPU* c, const std::string& winPath, uint32_t access, uint32
 		if (k != std::string::npos)
 			for (size_t i = 1; i <= k; i++) if (hp[i] == '/' || i == k) mkdir(hp.substr(0, i).c_str(), 0777);
 	}
-	struct stat st;
+	struct stat st{};
+	if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) fsc::changed(hp);
+	else
+	{
+		// the game folder: existence from the directory index, contents from the file cache (no FUSE round trips)
+		bool cDir = false;
+		int ex = fsc::exists(hp, cDir);
+		if (ex == 0) { setLastError(2); SET(0xffffffff); return; }
+		if (ex == 1 && !cDir)
+			if (auto mem = fsc::content(hp, st))
+			{
+				auto* f = new FileObj{-2, hp, false};
+				f->mem = mem; f->cached = true; f->st = st;
+				gOpens++;
+				SET(newHandle(f, KFile));
+				return;
+			}
+		if (ex == 1 && cDir) { auto* f = new FileObj{-1, hp, true}; gOpens++; SET(newHandle(f, KFile)); return; }
+	}
 	bool isDir = stat(hp.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 	int fd = isDir ? -1 : open(hp.c_str(), flags, 0666);
 	if (fd < 0 && !isDir) { if (!(flags & O_CREAT)) log("open failed: '%s' -> '%s' (errno %d)", winPath.c_str(), hp.c_str(), errno); setLastError(errno == ENOENT ? 2 : errno == EEXIST ? 80 : 5); SET(0xffffffff); return; }
@@ -727,10 +747,10 @@ static void openFile(CPU* c, const std::string& winPath, uint32_t access, uint32
 	if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (64 << 20))
 	{
 		auto t0 = std::chrono::steady_clock::now();
-		f->mem.resize((size_t)st.st_size);
+		auto buf = std::make_shared<std::vector<uint8_t>>((size_t)st.st_size);
 		size_t got = 0;
-		while (got < f->mem.size()) { ssize_t n = read(fd, f->mem.data() + got, f->mem.size() - got); if (n <= 0) break; got += (size_t)n; }
-		if (got == f->mem.size()) f->cached = true; else { f->mem.clear(); f->mem.shrink_to_fit(); lseek(fd, 0, SEEK_SET); }
+		while (got < buf->size()) { ssize_t n = read(fd, buf->data() + got, buf->size() - got); if (n <= 0) break; got += (size_t)n; }
+		if (got == buf->size()) { f->mem = buf; f->cached = true; } else lseek(fd, 0, SEEK_SET);
 		gReadUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 		gOpenBytes += got;
 	}
@@ -742,18 +762,18 @@ IMP_STD(K, CreateFileW, 7) { openFile(c, utf16to8(gwstr(ARG(0))), ARG(1), ARG(2)
 IMP_STD(K, ReadFile, 5)
 {
 	FileObj* f = fileOf(ARG(0));
-	if (!f || f->fd < 0) { SET(0); return; }
-	if (f->cached)
+	if (f && f->cached)
 	{
-		int64_t avail = std::max<int64_t>(0, (int64_t)f->mem.size() - f->pos);
+		int64_t avail = std::max<int64_t>(0, (int64_t)f->mem->size() - f->pos);
 		uint32_t n = (uint32_t)std::min<int64_t>(avail, ARG(2));
-		if (n) memcpy(guest::host(ARG(1)), f->mem.data() + f->pos, n);
+		if (n) memcpy(guest::host(ARG(1)), f->mem->data() + f->pos, n);
 		f->pos += n;
 		gReadCalls++; gReadBytes += n;
 		if (ARG(3)) guest::store<uint32_t>(ARG(3), n);
 		SET(1);
 		return;
 	}
+	if (!f || f->fd < 0) { SET(0); return; }
 	auto rt0 = std::chrono::steady_clock::now();
 	ssize_t n = read(f->fd, guest::host(ARG(1)), ARG(2));
 	gReadUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - rt0).count();
@@ -798,7 +818,7 @@ IMP_STD(K, SetFilePointer, 4)
 	int64_t off = (int32_t)ARG(1);
 	if (ARG(2)) off |= (int64_t)(int32_t)guest::load<uint32_t>(ARG(2)) << 32;
 	off_t r;
-	if (f->cached) { int64_t b = ARG(3) == 0 ? 0 : ARG(3) == 1 ? f->pos : (int64_t)f->mem.size(); if (b + off < 0) { setLastError(131); SET(0xffffffff); return; } r = f->pos = b + off; }
+	if (f->cached) { int64_t b = ARG(3) == 0 ? 0 : ARG(3) == 1 ? f->pos : (int64_t)f->mem->size(); if (b + off < 0) { setLastError(131); SET(0xffffffff); return; } r = f->pos = b + off; }
 	else r = lseek(f->fd, off, ARG(3) == 0 ? SEEK_SET : ARG(3) == 1 ? SEEK_CUR : SEEK_END);
 	if (ARG(2)) guest::store<uint32_t>(ARG(2), (uint32_t)((uint64_t)r >> 32));
 	SET((uint32_t)r);
@@ -809,7 +829,7 @@ IMP_STD(K, SetFilePointerEx, 5)
 	if (!f) { SET(0); return; }
 	int64_t off = (int64_t)(ARG(1) | (uint64_t)ARG(2) << 32);
 	off_t r;
-	if (f->cached) { int64_t b = ARG(4) == 0 ? 0 : ARG(4) == 1 ? f->pos : (int64_t)f->mem.size(); if (b + off < 0) { SET(0); return; } r = f->pos = b + off; }
+	if (f->cached) { int64_t b = ARG(4) == 0 ? 0 : ARG(4) == 1 ? f->pos : (int64_t)f->mem->size(); if (b + off < 0) { SET(0); return; } r = f->pos = b + off; }
 	else r = lseek(f->fd, off, ARG(4) == 0 ? SEEK_SET : ARG(4) == 1 ? SEEK_CUR : SEEK_END);
 	if (ARG(3)) guest::store<int64_t>(ARG(3), r);
 	SET(1);
@@ -818,12 +838,12 @@ IMP_STD(K, GetFileSize, 2)
 {
 	FileObj* f = fileOf(ARG(0));
 	struct stat st;
-	if (!f || fstat(f->fd, &st)) { SET(0xffffffff); return; }
+	if (!f || fileStat(f, &st)) { SET(0xffffffff); return; }
 	if (ARG(1)) guest::store<uint32_t>(ARG(1), (uint32_t)((uint64_t)st.st_size >> 32));
 	SET((uint32_t)st.st_size);
 }
-IMP_STD(K, GetFileSizeEx, 2) { FileObj* f = fileOf(ARG(0)); struct stat st; if (!f || fstat(f->fd, &st)) { SET(0); return; } guest::store<int64_t>(ARG(1), st.st_size); SET(1); }
-IMP_STD(K, SetEndOfFile, 1) { FileObj* f = fileOf(ARG(0)); SET(f && ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0); }
+IMP_STD(K, GetFileSizeEx, 2) { FileObj* f = fileOf(ARG(0)); struct stat st; if (!f || fileStat(f, &st)) { SET(0); return; } guest::store<int64_t>(ARG(1), st.st_size); SET(1); }
+IMP_STD(K, SetEndOfFile, 1) { FileObj* f = fileOf(ARG(0)); SET(f && f->fd >= 0 && ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0); }
 IMP_STD(K, FlushFileBuffers, 1) { SET(1); }
 IMP_STD(K, SetFileTime, 4) { SET(1); }
 static uint64_t toFileTime(time_t t) { return ((uint64_t)t + 11644473600ull) * 10000000ull; }
@@ -831,7 +851,7 @@ IMP_STD(K, GetFileInformationByHandle, 2)
 {
 	FileObj* f = fileOf(ARG(0));
 	struct stat st;
-	if (!f || fstat(f->fd, &st)) { SET(0); return; }
+	if (!f || fileStat(f, &st)) { SET(0); return; }
 	uint32_t p = ARG(1);
 	memset(guest::host(p), 0, 52);
 	guest::store<uint32_t>(p, 0x80);
@@ -843,16 +863,17 @@ IMP_STD(K, GetFileInformationByHandle, 2)
 	guest::store<uint32_t>(p + 44, 1);
 	SET(1);
 }
-IMP_STD(K, DeleteFileA, 1) { SET(unlink(hostPath(gstr(ARG(0))).c_str()) == 0); }
-IMP_STD(K, DeleteFileW, 1) { SET(unlink(hostPath(utf16to8(gwstr(ARG(0)))).c_str()) == 0); }
-IMP_STD(K, RemoveDirectoryA, 1) { SET(rmdir(hostPath(gstr(ARG(0))).c_str()) == 0); }
-IMP_STD(K, RemoveDirectoryW, 1) { SET(rmdir(hostPath(utf16to8(gwstr(ARG(0)))).c_str()) == 0); }
-IMP_STD(K, CreateDirectoryW, 2) { SET(mkdir(hostPath(utf16to8(gwstr(ARG(0)))).c_str(), 0777) == 0); }
-IMP_STD(K, MoveFileW, 2) { SET(rename(hostPath(utf16to8(gwstr(ARG(0)))).c_str(), hostPath(utf16to8(gwstr(ARG(1)))).c_str()) == 0); }
+IMP_STD(K, DeleteFileA, 1) { std::string h = hostPath(gstr(ARG(0))); fsc::changed(h); SET(unlink(h.c_str()) == 0); }
+IMP_STD(K, DeleteFileW, 1) { std::string h = hostPath(utf16to8(gwstr(ARG(0)))); fsc::changed(h); SET(unlink(h.c_str()) == 0); }
+IMP_STD(K, RemoveDirectoryA, 1) { std::string h = hostPath(gstr(ARG(0))); fsc::changed(h); SET(rmdir(h.c_str()) == 0); }
+IMP_STD(K, RemoveDirectoryW, 1) { std::string h = hostPath(utf16to8(gwstr(ARG(0)))); fsc::changed(h); SET(rmdir(h.c_str()) == 0); }
+IMP_STD(K, CreateDirectoryW, 2) { std::string h = hostPath(utf16to8(gwstr(ARG(0)))); fsc::changed(h); SET(mkdir(h.c_str(), 0777) == 0); }
+IMP_STD(K, MoveFileW, 2) { std::string a = hostPath(utf16to8(gwstr(ARG(0)))), b = hostPath(utf16to8(gwstr(ARG(1)))); fsc::changed(a); fsc::changed(b); SET(rename(a.c_str(), b.c_str()) == 0); }
 IMP_STD(K, CopyFileA, 3)
 {
 	FILE* a = fopen(hostPath(gstr(ARG(0))).c_str(), "rb");
 	if (!a) { SET(0); return; }
+	fsc::changed(hostPath(gstr(ARG(1))));
 	FILE* b = fopen(hostPath(gstr(ARG(1))).c_str(), "wb");
 	if (!b) { fclose(a); SET(0); return; }
 	char buf[65536]; size_t n;
@@ -877,7 +898,9 @@ IMP_STD(K, GetDiskFreeSpaceExW, 4) { diskFree(c, ARG(1), ARG(2), ARG(3)); }
 static void fillFind(uint32_t out, const std::string& hp, const std::string& name, bool wide)
 {
 	struct stat st{};
-	stat((hp + "/" + name).c_str(), &st);
+	bool isDir = false;
+	if (fsc::exists(hp + "/" + name, isDir) == 1) { st.st_mode = isDir ? S_IFDIR : S_IFREG; st.st_mtime = st.st_ctime = st.st_atime = 1067212800; /* 2003 */ }
+	else stat((hp + "/" + name).c_str(), &st);
 	memset(guest::host(out), 0, wide ? 592 : 320);
 	guest::store<uint32_t>(out, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
 	guest::store<uint64_t>(out + 4, toFileTime(st.st_ctime));
@@ -901,7 +924,9 @@ static void findFirst(CPU* c, const std::string& winPattern, uint32_t out, bool 
 	std::string hp = hostPath(dirWin);
 	auto* fo = new FindObj;
 	fo->dirHost = hp;
-	if (DIR* d = opendir(hp.c_str()))
+	std::vector<fsc::Entry> ents;
+	if (fsc::list(hp, ents)) { for (auto& e : ents) if (wildMatch(pat.c_str(), e.name.c_str())) fo->names.push_back(e.name); }
+	else if (DIR* d = opendir(hp.c_str()))
 	{
 		while (auto* e = readdir(d)) if (wildMatch(pat.c_str(), e->d_name)) fo->names.push_back(e->d_name);
 		closedir(d);
@@ -1035,7 +1060,7 @@ IMP_STD(K, GetFileTime, 4)
 {
 	FileObj* f = fileOf(ARG(0));
 	struct stat st;
-	if (!f || fstat(f->fd, &st)) { SET(0); return; }
+	if (!f || fileStat(f, &st)) { SET(0); return; }
 	uint64_t ft = (uint64_t)st.st_mtime * 10000000ull + 116444736000000000ull;
 	for (int i = 1; i <= 3; i++) if (ARG(i)) guest::store<uint64_t>(ARG(i), ft);
 	SET(1);

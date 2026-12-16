@@ -148,3 +148,18 @@ uint32_t spawnMainThread(CPU* c);        // sets up TEB/TLS/stack for the callin
 }
 
 namespace rt { extern std::atomic<uint32_t> gLowerCallers[64], gLowerKeys[64]; }
+
+// fscache.cpp: directory index and file contents of the game folder (see there)
+#include <memory>
+#include <sys/stat.h>
+namespace rt { std::string foldName(const std::string& s); }   // case folding of file names (ASCII, Cyrillic)
+namespace fsc
+{
+struct Entry { std::string name; bool dir; };
+bool list(const std::string& hostDir, std::vector<Entry>& out);   // false: not in the game folder, read it yourself
+bool child(const std::string& hostDir, const std::string& part, std::string& actual, bool& isDir);
+int exists(const std::string& hostPath, bool& isDir);   // -1: not in the game folder
+void changed(const std::string& hostPath);
+std::shared_ptr<const std::vector<uint8_t>> content(const std::string& hostPath, struct stat& st);
+void stats(uint64_t& hits, uint64_t& loads, uint64_t& dirReads, uint64_t& bytes);
+}
