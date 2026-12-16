@@ -29,6 +29,27 @@ public class GameActivity extends Activity {
     static native void nativeSurface(Object surface);
     static native long nativeFramesShown();
     static native void nativeTouch(int action, float x, float y, int viewW, int viewH);
+    static native void nativeSettings(int renderW, int renderH);
+    static native void nativeKey(int dik, boolean down);
+    static native void nativeMouseMove(int dx, int dy);
+    static native void nativeMouseButton(int button, boolean down);
+    static native void nativeWheel(int dz);
+
+    private TouchControls controls;
+    private float padSens = 1f;
+    private float rsX, rsY, lsX, lsY;                 // gamepad sticks
+    private boolean pW, pA, pS, pD, l2, r2;
+    private final Runnable padTick = new Runnable() {
+        @Override public void run() {
+            // right stick aims: a steady stream of mouse motion while it is held
+            float dz = 0.15f, x = Math.abs(rsX) > dz ? rsX : 0, y = Math.abs(rsY) > dz ? rsY : 0;
+            if (x != 0 || y != 0) {
+                float k = 28f * padSens;
+                nativeMouseMove(Math.round(x * Math.abs(x) * k), Math.round(y * Math.abs(y) * k));
+            }
+            handler.postDelayed(this, 16);
+        }
+    };
 
     private TextView log;
     private ScrollView scroll;
@@ -38,6 +59,69 @@ public class GameActivity extends Activity {
     @Override
     public void onBackPressed() {
         scroll.setVisibility(scroll.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+    }
+
+    // ---- gamepad, PS2 layout (DirectInput keys / mouse of the game's default bindings)
+    private static int padCode(int key) {
+        switch (key) {
+            case android.view.KeyEvent.KEYCODE_BUTTON_R1: return TouchControls.MOUSE;          // shoot
+            case android.view.KeyEvent.KEYCODE_BUTTON_L1: return TouchControls.MOUSE + 1;      // Bullet Time
+            case android.view.KeyEvent.KEYCODE_BUTTON_A: return TouchControls.DIK_SPACE;       // Cross: jump
+            case android.view.KeyEvent.KEYCODE_BUTTON_B: return TouchControls.DIK_C;           // Circle: crouch
+            case android.view.KeyEvent.KEYCODE_BUTTON_X: return TouchControls.DIK_R;           // Square: reload
+            case android.view.KeyEvent.KEYCODE_BUTTON_Y: return TouchControls.DIK_E;           // Triangle: use
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT: return TouchControls.DIK_TAB;        // painkillers
+            case android.view.KeyEvent.KEYCODE_BUTTON_START: return TouchControls.DIK_ESC;     // pause
+            case android.view.KeyEvent.KEYCODE_BUTTON_THUMBL: return TouchControls.DIK_LSHIFT;
+            case android.view.KeyEvent.KEYCODE_BUTTON_R2: return TouchControls.MOUSE;
+            case android.view.KeyEvent.KEYCODE_BUTTON_L2: return TouchControls.DIK_LSHIFT;
+        }
+        return -1;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+        int src = e.getSource();
+        boolean pad = (src & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                || (src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                || (src & android.view.InputDevice.SOURCE_DPAD) == android.view.InputDevice.SOURCE_DPAD;
+        int k = e.getKeyCode();
+        if (!pad || k == android.view.KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e);
+        boolean down = e.getAction() == android.view.KeyEvent.ACTION_DOWN;
+        if (e.getAction() == android.view.KeyEvent.ACTION_MULTIPLE) return true;
+        if (down && e.getRepeatCount() > 0) return true;
+        if (k == android.view.KeyEvent.KEYCODE_BUTTON_SELECT) { if (down) controls.setGameMode(!controls.gameMode()); return true; }
+        if (k == android.view.KeyEvent.KEYCODE_DPAD_UP) { if (down) nativeWheel(120); return true; }
+        if (k == android.view.KeyEvent.KEYCODE_DPAD_DOWN) { if (down) nativeWheel(-120); return true; }
+        // in the menus the face buttons act as Enter / Esc and the d-pad as arrows
+        if (!controls.gameMode()) {
+            if (k == android.view.KeyEvent.KEYCODE_BUTTON_A) { nativeKey(TouchControls.DIK_ENTER, down); return true; }
+            if (k == android.view.KeyEvent.KEYCODE_BUTTON_B) { nativeKey(TouchControls.DIK_ESC, down); return true; }
+        }
+        int c = padCode(k);
+        if (c >= 0) { if (down) controls.setGameMode(true); TouchControls.press(c, down); return true; }
+        return true;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if ((e.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) != android.view.InputDevice.SOURCE_JOYSTICK
+                || e.getAction() != android.view.MotionEvent.ACTION_MOVE) return super.dispatchGenericMotionEvent(e);
+        lsX = e.getAxisValue(android.view.MotionEvent.AXIS_X); lsY = e.getAxisValue(android.view.MotionEvent.AXIS_Y);
+        rsX = e.getAxisValue(android.view.MotionEvent.AXIS_Z); rsY = e.getAxisValue(android.view.MotionEvent.AXIS_RZ);
+        float t = 0.45f;
+        boolean w = lsY < -t, s = lsY > t, a = lsX < -t, d = lsX > t;
+        if (w != pW) { pW = w; nativeKey(TouchControls.DIK_W, w); }
+        if (s != pS) { pS = s; nativeKey(TouchControls.DIK_S, s); }
+        if (a != pA) { pA = a; nativeKey(TouchControls.DIK_A, a); }
+        if (d != pD) { pD = d; nativeKey(TouchControls.DIK_D, d); }
+        // analogue triggers (pads that report them only as axes)
+        float lt = Math.max(e.getAxisValue(android.view.MotionEvent.AXIS_LTRIGGER), e.getAxisValue(android.view.MotionEvent.AXIS_BRAKE));
+        float rt = Math.max(e.getAxisValue(android.view.MotionEvent.AXIS_RTRIGGER), e.getAxisValue(android.view.MotionEvent.AXIS_GAS));
+        if ((lt > 0.5f) != l2) { l2 = lt > 0.5f; nativeKey(TouchControls.DIK_LSHIFT, l2); }
+        if ((rt > 0.5f) != r2) { r2 = rt > 0.5f; nativeMouseButton(0, r2); }
+        if (w || s || a || d || Math.abs(rsX) > 0.3f || Math.abs(rsY) > 0.3f) controls.setGameMode(true);
+        return true;
     }
 
     @Override
@@ -53,13 +137,11 @@ public class GameActivity extends Activity {
             @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) { nativeSurface(h.getSurface()); }
             @Override public void surfaceDestroyed(SurfaceHolder h) { nativeSurface(null); }
         });
-        view.setOnTouchListener((v, e) -> {
-            int a = e.getActionMasked();
-            int act = a == android.view.MotionEvent.ACTION_DOWN ? 0 : (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) ? 1 : 2;
-            nativeTouch(act, e.getX(), e.getY(), v.getWidth(), v.getHeight());
-            return true;
-        });
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        android.content.Intent in = getIntent();
+        padSens = in.getIntExtra("padSens", 100) / 100f;
+        controls = new TouchControls(this, in.getIntExtra("lookSens", 100) / 100f, in.getIntExtra("padAlpha", 55), in.getIntExtra("padSize", 100) / 100f);
+        root.addView(controls, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         scroll = new ScrollView(this);
         scroll.setBackgroundColor(0xcc000000);
         log = new TextView(this);
@@ -79,7 +161,10 @@ public class GameActivity extends Activity {
         DisplayMetrics dm = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(dm);
         int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
+        int scale = getIntent().getIntExtra("scale", 100);
+        if (scale > 0) nativeSettings((w * scale / 100) & ~7, (h * scale / 100) & ~7);
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
+        handler.post(padTick);
         handler.post(new Runnable() {
             @Override public void run() {
                 String s = nativePollLog();

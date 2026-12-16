@@ -413,12 +413,21 @@ static void fillCaps(uint32_t p)
 }
 
 static const uint32_t kModes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 768}, {1280, 800}, {1280, 960}, {1280, 1024}, {1366, 768}, {1440, 900}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200}};
-static uint32_t modeCount() { return sizeof kModes / sizeof kModes[0] * 2; }   // each in X8R8G8B8 and R5G6B5
-static void modeAt(uint32_t i, uint32_t p)
+// the list plus the launcher's resolution (the phone's own aspect), each in X8R8G8B8 and R5G6B5
+static uint32_t modeList(uint32_t i, uint32_t* w, uint32_t* h)
 {
 	uint32_t n = sizeof kModes / sizeof kModes[0];
-	guest::store<uint32_t>(p, kModes[i % n][0]); guest::store<uint32_t>(p + 4, kModes[i % n][1]);
-	guest::store<uint32_t>(p + 8, 60); guest::store<uint32_t>(p + 12, i < n ? FMT_X8R8G8B8 : FMT_R5G6B5);
+	bool extra = rt::config.renderW && rt::config.renderH;
+	uint32_t all = n + (extra ? 1 : 0);
+	if (w) { uint32_t k = i % all; if (k < n) { *w = kModes[k][0]; *h = kModes[k][1]; } else { *w = rt::config.renderW; *h = rt::config.renderH; } }
+	return all;
+}
+static uint32_t modeCount() { return modeList(0, nullptr, nullptr) * 2; }
+static void modeAt(uint32_t i, uint32_t p)
+{
+	uint32_t w = 0, h = 0, all = modeList(i, &w, &h);
+	guest::store<uint32_t>(p, w); guest::store<uint32_t>(p + 4, h);
+	guest::store<uint32_t>(p + 8, 60); guest::store<uint32_t>(p + 12, i < all ? FMT_X8R8G8B8 : FMT_R5G6B5);
 }
 static bool textureFormatOk(uint32_t f)
 {

@@ -175,6 +175,15 @@ void loadOnce()
 		if (!t.empty()) log("registry: seeded from the game folder's Settings.reg");
 	}
 	parse(t);
+	// the launcher's resolution: the game has no setting for it on the phone (its start-up dialog is skipped)
+	if (config.renderW && config.renderH)
+	{
+		Key& k = ensure("HKEY_CURRENT_USER\\Software\\Remedy Entertainment\\Max Payne 2\\Video Settings");
+		auto dw = [&](const char* name, uint32_t d) { Value& v = k.values[lower(name)]; v.name = name; v.type = 4; v.data.assign((uint8_t*)&d, (uint8_t*)&d + 4); };
+		dw("Display Width", config.renderW);
+		dw("Display Height", config.renderH);
+		log("registry: resolution %ux%u (from the launcher)", config.renderW, config.renderH);
+	}
 	log("registry: %zu keys", keys.size());
 }
 

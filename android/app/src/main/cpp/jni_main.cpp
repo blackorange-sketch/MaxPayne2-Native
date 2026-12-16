@@ -100,3 +100,53 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeTouch(JN
 	else if (action == 1) { input::mouseButton(0, false); user32::setKey(1, false); if (hwnd) user32::post(hwnd, 0x0202, 0, lp); } // WM_LBUTTONUP
 	else if (hwnd) user32::post(hwnd, 0x0200, 1, lp);                                                                            // WM_MOUSEMOVE
 }
+
+// ---- launcher settings: render resolution (the game's "Display Width / Height"), before nativeStart
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeSettings(JNIEnv*, jclass, jint renderW, jint renderH)
+{
+	rt::config.renderW = renderW > 0 ? (uint32_t)renderW : 0;
+	rt::config.renderH = renderH > 0 ? (uint32_t)renderH : 0;
+}
+
+// ---- touch controls and gamepads: DirectInput keys (scan codes), relative mouse, buttons, wheel. The window also
+// gets key messages for the few keys the menus read that way.
+static uint32_t vkOf(int dik)
+{
+	switch (dik)
+	{
+	case 0x01: return 0x1b;   // Esc
+	case 0x1c: return 0x0d;   // Enter
+	case 0x39: return 0x20;   // Space
+	case 0x0f: return 0x09;   // Tab
+	case 0x0e: return 0x08;   // Backspace
+	case 0x2a: return 0x10;   // Shift
+	case 0x1d: return 0x11;   // Ctrl
+	case 0xc8: return 0x26; case 0xd0: return 0x28; case 0xcb: return 0x25; case 0xcd: return 0x27;   // arrows
+	}
+	static const char row1[] = "1234567890", rowq[] = "QWERTYUIOP", rowa[] = "ASDFGHJKL", rowz[] = "ZXCVBNM";
+	if (dik >= 0x02 && dik <= 0x0b) return (uint32_t)row1[dik - 0x02];
+	if (dik >= 0x10 && dik <= 0x19) return (uint32_t)rowq[dik - 0x10];
+	if (dik >= 0x1e && dik <= 0x26) return (uint32_t)rowa[dik - 0x1e];
+	if (dik >= 0x2c && dik <= 0x32) return (uint32_t)rowz[dik - 0x2c];
+	return 0;
+}
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeKey(JNIEnv*, jclass, jint dik, jboolean down)
+{
+	input::key(dik, down);
+	if (uint32_t vk = vkOf(dik))
+	{
+		user32::setKey((int)vk, down);
+		if (uint32_t hwnd = user32::mainWindow())
+		{
+			uint32_t lp = (uint32_t)(dik & 0xff) << 16 | 1 | (down ? 0 : 0xc0000000u);
+			user32::post(hwnd, down ? 0x0100 : 0x0101, vk, lp);   // WM_KEYDOWN / WM_KEYUP
+		}
+	}
+}
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseMove(JNIEnv*, jclass, jint dx, jint dy) { input::mouseMove(dx, dy); }
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseButton(JNIEnv*, jclass, jint b, jboolean down)
+{
+	input::mouseButton(b, down);
+	user32::setKey(b == 0 ? 1 : b == 1 ? 2 : 4, down);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeWheel(JNIEnv*, jclass, jint dz) { input::mouseWheel(dz); }

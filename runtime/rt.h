@@ -24,6 +24,7 @@ struct Config
 	std::string dataRoot = "/tmp/mp2-data";       // writable area for everything else (saves, settings, logs)
 	std::string logFile;
 	bool lenient = false;                         // unimplemented imports return 0 and are logged (bring-up), else fatal
+	uint32_t renderW = 0, renderH = 0;            // resolution chosen in the launcher (0: the game's own setting)
 };
 std::string commandLine();    // the game's command line
 extern std::string buildId;   // the app's build (git commit), for the log

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.util.DisplayMetrics;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -85,7 +86,7 @@ public class LauncherActivity extends Activity {
         status = label("", 11, DIM, false, 0.05f);
         left.addView(status);
         String id = BuildConfig.BUILD_ID;
-        left.addView(label("v" + BuildConfig.VERSION_NAME + "  •  " + id.substring(0, Math.min(7, id.length())) + "  •  no picture yet: bring-up build", 10, 0xff5d6878, false, 0.05f));
+        left.addView(label("v" + BuildConfig.VERSION_NAME + "  •  " + id.substring(0, Math.min(7, id.length())) + "  •  early build", 10, 0xff5d6878, false, 0.05f));
 
         // right: tabbed panel
         LinearLayout panel = new LinearLayout(this);
@@ -133,6 +134,15 @@ public class LauncherActivity extends Activity {
         folderValue.setPadding(0, dp(2), 0, dp(8));
         p.addView(folderValue);
         p.addView(button("CHANGE…", false, v -> pickFolder()), new LinearLayout.LayoutParams(dp(150), dp(40)));
+        p.addView(heading("Resolution"));
+        TextView res = label("", 13, TEXT, false, 0);
+        res.setText(scaleText(prefs.getInt("scale", 0)));
+        p.addView(res);
+        p.addView(button("CHANGE", false, v -> {
+            int k = (prefs.getInt("scale", 0) + 1) % SCALES.length;
+            prefs.edit().putInt("scale", k).apply();
+            res.setText(scaleText(k));
+        }), new LinearLayout.LayoutParams(dp(150), dp(40)));
         p.addView(heading("Checks"));
         checks = label("", 13, TEXT, false, 0);
         checks.setLineSpacing(dp(3), 1f);
@@ -148,14 +158,55 @@ public class LauncherActivity extends Activity {
         LinearLayout p = page();
         s.addView(p);
         p.addView(heading("Touch"));
-        p.addView(label("Two virtual sticks (move / aim), shoot, jump, Bullet Time, reload and weapon buttons — "
-                + "they arrive together with the picture (render driver).", 12, DIM, false, 0));
+        p.addView(label("Left half: move stick. Right half: drag to aim. Buttons: shoot, Bullet Time, shootdodge, jump, crouch, "
+                + "reload, use, next weapon, painkillers, pause. The corner button switches between the in-game controls "
+                + "and the mouse cursor for the menus.", 12, DIM, false, 0));
+        p.addView(slider("Aim sensitivity", "lookSens", 100, 20, 300, "%"));
+        p.addView(slider("Buttons opacity", "padAlpha", 55, 15, 100, "%"));
+        p.addView(slider("Buttons size", "padSize", 100, 60, 160, "%"));
         p.addView(heading("Gamepad"));
-        p.addView(label("The game's own joystick support is used, with a PS2-style default layout; remapping will be here.", 12, DIM, false, 0));
+        p.addView(label("PS2 layout: left stick move, right stick aim, R1 / R2 shoot, L1 Bullet Time, L2 shootdodge, "
+                + "Cross jump, Circle crouch, Square reload, Triangle use, D-pad up / down weapons, D-pad left painkillers, "
+                + "Start pause, Select menu cursor.", 12, DIM, false, 0));
+        p.addView(slider("Stick aim speed", "padSens", 100, 20, 300, "%"));
         pads = label("", 13, TEXT, false, 0);
         pads.setPadding(0, dp(8), 0, 0);
         p.addView(pads);
         return s;
+    }
+
+    // a labelled slider saved in the preferences
+    private View slider(String name, String key, int def, int min, int max, String unit) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(10), 0, 0);
+        TextView t = label("", 13, TEXT, false, 0);
+        int v0 = prefs.getInt(key, def);
+        t.setText(name + ":  " + v0 + unit);
+        android.widget.SeekBar sb = new android.widget.SeekBar(this);
+        sb.setMax(max - min);
+        sb.setProgress(v0 - min);
+        sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int v, boolean user) {
+                t.setText(name + ":  " + (v + min) + unit);
+                prefs.edit().putInt(key, v + min).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
+        box.addView(t);
+        box.addView(sb, new LinearLayout.LayoutParams(-1, dp(36)));
+        return box;
+    }
+
+    // render resolution: a share of the screen's own size (its aspect), or the game's 1920x1080
+    static final int[] SCALES = {100, 85, 75, 66, 50, 0};
+    private String scaleText(int k) {
+        if (SCALES[k] == 0) return "1920 x 1080 (the game's setting)";
+        DisplayMetrics dm = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
+        return SCALES[k] + "%  —  " + (w * SCALES[k] / 100 & ~7) + " x " + (h * SCALES[k] / 100 & ~7);
     }
 
     private View logPage() {
@@ -269,7 +320,10 @@ public class LauncherActivity extends Activity {
     private void play() {
         if (!storageOk()) { requestStorage(); return; }
         if (!new File(gameRoot(), "MaxPayne2.exe").exists()) { pickFolder(); return; }
-        startActivity(new Intent(this, GameActivity.class).putExtra("game", gameRoot()));
+        startActivity(new Intent(this, GameActivity.class).putExtra("game", gameRoot())
+                .putExtra("scale", SCALES[prefs.getInt("scale", 0)])
+                .putExtra("lookSens", prefs.getInt("lookSens", 100)).putExtra("padSens", prefs.getInt("padSens", 100))
+                .putExtra("padAlpha", prefs.getInt("padAlpha", 55)).putExtra("padSize", prefs.getInt("padSize", 100)));
     }
 
     private void pickFolder() {
