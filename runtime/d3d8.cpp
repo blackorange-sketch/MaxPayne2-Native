@@ -1,3 +1,4 @@
+#include <cstdarg>
 // d3d8.dll for the game's render driver (e2_d3d8_driver_mfc.dll): Direct3D 8 as COM objects in guest memory.
 //
 // Stage 1 (this file): the complete interface surface with real resources (textures, surfaces and buffers live in
@@ -431,6 +432,10 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 		Obj* t = newObj(Texture);
 		t->w = ARG(1); t->h = ARG(2); t->levels = levelCount(t->w, t->h, ARG(3)); t->usage = ARG(4); t->fmt = ARG(5); t->pool = ARG(6);
 		allocLevels(t);
+		{
+			static std::map<uint64_t, int> seen;   // the first textures of each format / usage / pool
+			if (seen[(uint64_t)t->fmt << 32 | t->usage << 8 | t->pool]++ < 3) log("d3d8: CreateTexture %ux%u, %u levels, format %u, usage %x, pool %u", t->w, t->h, t->levels, t->fmt, t->usage, t->pool);
+		}
 		out(ARG(7), t);
 		SET(OK);
 		return;
@@ -756,15 +761,52 @@ static void method(CPU* c)
 }
 
 // ---- draw / present: counted here, drawn by the backend
+// a frame described draw by draw in the log, once in the menu (frames 600 and 3000): what the game draws and how
+static bool dumpThis = false;
+static std::string fmt(const char* f, ...)
+{
+	char b[256];
+	va_list ap;
+	va_start(ap, f);
+	vsnprintf(b, sizeof b, f, ap);
+	va_end(ap);
+	return b;
+}
+static void dumpDraw(const DrawCall& d)
+{
+	Obj* t = st.tex[0];
+	const uint32_t* s0 = st.tss[0];
+	std::string tex = t ? fmt("%ux%u f%u%s", t->w, t->h, t->fmt, t->usage & 1 ? " rt" : "") : std::string("none");
+	Obj* t1 = st.tex[1];
+	log("  draw %llu: prim %u x%u %s%s vs %x ps %x | t0 %s t1 %s | c0 op%u %x %x a0 op%u %x %x c1 op%u | blend %u %u/%u at %u/%u z %u/%u cull %u tf %08x | rt %s%s",
+		(unsigned long long)drawsFrame, d.prim, d.count, d.indexed ? "idx" : "", d.upVerts ? " UP" : "", st.vs, st.ps,
+		tex.c_str(), t1 ? fmt("%ux%u f%u", t1->w, t1->h, t1->fmt).c_str() : "none",
+		s0[TSS_COLOROP], s0[TSS_COLORARG1], s0[TSS_COLORARG2], s0[TSS_ALPHAOP], s0[TSS_ALPHAARG1], s0[TSS_ALPHAARG2], st.tss[1][TSS_COLOROP],
+		st.rs[RS_ALPHABLENDENABLE], st.rs[RS_SRCBLEND], st.rs[RS_DESTBLEND], st.rs[RS_ALPHATESTENABLE], st.rs[RS_ALPHAREF],
+		st.rs[RS_ZENABLE], st.rs[RS_ZFUNC], st.rs[RS_CULLMODE], st.rs[RS_TEXTUREFACTOR],
+		st.renderTarget && !st.renderTarget->isBackBuffer ? fmt("%ux%u", st.renderTarget->w, st.renderTarget->h).c_str() : "back", st.rs[RS_LIGHTING] ? " lit" : "");
+	// the first vertices of drawn-from-memory geometry: positions, colour
+	if (d.upVerts && d.upStride >= 16)
+		for (int i = 0; i < 2; i++)
+		{
+			const float* v = (const float*)guest::host(d.upVerts + i * d.upStride);
+			uint32_t c = d.upStride >= 20 ? guest::load<uint32_t>(d.upVerts + i * d.upStride + 16) : 0;
+			log("    v%d: %.1f %.1f %.3f %.3f | %08x", i, v[0], v[1], v[2], v[3], c);
+		}
+}
 void draw(const DrawCall& d)
 {
 	draws++;
 	drawsFrame++;
+	if (dumpThis) dumpDraw(d);
 	backend::draw(d);
 }
 void present()
 {
 	frames++;
+	if (dumpThis) log("d3d8: end of the dumped frame %llu", (unsigned long long)frames - 1);
+	dumpThis = frames == 600 || frames == 3000;
+	if (dumpThis) log("d3d8: frame %llu, draw by draw:", (unsigned long long)frames);
 	backend::present();
 	static auto last = std::chrono::steady_clock::now();
 	static auto logT = last;
