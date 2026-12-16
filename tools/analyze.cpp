@@ -46,6 +46,7 @@ static bool isCode(uint32_t va)
 	return s && (s->flags & 0x20000000);
 }
 
+std::vector<uint32_t> relocSlots;   // RVAs of the absolute addresses (from .reloc)
 static void loadPE(const char* path)
 {
 	FILE* f = fopen(path, "rb");
@@ -73,6 +74,26 @@ static void loadPE(const char* path)
 		secs.push_back(s);
 	}
 
+	// Base relocations: every absolute address in the image (HIGHLOW entries)
+	{
+		uint32_t relRva = rd<uint32_t>(opt + 96 + 5 * 8), relSize = rd<uint32_t>(opt + 96 + 5 * 8 + 4);
+		auto rs = secOfRva(relRva);
+		if (relRva && rs)
+		{
+			size_t p = rs->raw + (relRva - rs->va), end = p + relSize;
+			while (p + 8 <= end)
+			{
+				uint32_t page = rd<uint32_t>(p), bs = rd<uint32_t>(p + 4);
+				if (bs < 8) break;
+				for (uint32_t k = 8; k + 2 <= bs; k += 2)
+				{
+					uint16_t e = rd<uint16_t>(p + k);
+					if ((e >> 12) == 3) relocSlots.push_back(page + (e & 0xfff));
+				}
+				p += bs;
+			}
+		}
+	}
 	// Import directory
 	uint32_t impRva = rd<uint32_t>(opt + 96 + 8);
 	auto rvaOff = [&](uint32_t rva) -> size_t {
@@ -327,11 +348,41 @@ int main(int argc, char** argv)
 				uint32_t a = imageBase + sec.va + o;
 				if (covered(a) || covered(a + 3)) continue;
 				uint32_t v = rd<uint32_t>(sec.raw + o);
-				if (v < imageBase || !isCode(v) || funcs.count(v) || seenInsn.count(v) || covered(v)) continue;
+				if (v < imageBase || !isCode(v) || funcs.count(v)) continue;
+				// the target: code nothing covers yet, or the start of an instruction already decoded (a function
+				// that other code also jumps into, e.g. MFC's CWinThread::Delete at 6f1117, reached from a vtable)
+				if (covered(v) && !seenInsn.count(v)) continue;
+				if (seenInsn.count(v)) st["code_data_ptr_seed_insn"]++;
 				addFunc(v);
 				st["code_data_ptr_seed"]++;
 				again = true;
 			}
+		}
+		if (again) drain();
+	}
+	// Relocated absolute addresses that point at a decoded instruction right after a ret / jmp / int3 padding: a
+	// function start that other code also reaches by a jump (so the decoder never made it a function), referenced
+	// from a table the decoder could not tell from code (MFC71 keeps its vtables in .text: CWinThread::Delete
+	// at 6f1117 follows a ret and is only called through its vtable)
+	for (bool again = true; again;)
+	{
+		again = false;
+		uint8_t b[3];
+		for (uint32_t rva : relocSlots)
+		{
+			auto rs = secOfRva(rva);
+			if (!rs || rva - rs->va + 4 > rs->rsize) continue;
+			uint32_t v = rd<uint32_t>(rs->raw + (rva - rs->va));
+			if (v < imageBase || !isCode(v) || funcs.count(v) || (!seenInsn.count(v) && covered(v))) continue;
+			bool boundary = (readVA(v - 1, b, 1) && (b[0] == 0xc3 || b[0] == 0xcc) && seenInsn.count(v - 1)) ||
+				(readVA(v - 1, b, 1) && b[0] == 0xcc) ||
+				(seenInsn.count(v - 3) && readVA(v - 3, b, 1) && b[0] == 0xc2) ||
+				(seenInsn.count(v - 5) && readVA(v - 5, b, 1) && b[0] == 0xe9) ||
+				(seenInsn.count(v - 2) && readVA(v - 2, b, 1) && b[0] == 0xeb);
+			if (!boundary) continue;
+			addFunc(v);
+			st["reloc_boundary_seed"]++;
+			again = true;
 		}
 		if (again) drain();
 	}

@@ -268,8 +268,11 @@ IMP_STD(K, GetFileAttributesA, 1)
 	if (ex == 1) { SET(isDir ? 0x10 : 0x80); return; }
 	if (ex == 0 || stat(hp.c_str(), &st))
 	{
-		static int misses = 0;
-		if (misses++ < 60) log("GetFileAttributesA: no '%s' -> '%s'", ansiToUtf8(w).c_str(), hp.c_str());
+		// a missing directory (no extension) is rarer and matters more (R_FileException_DirectoryNotFound)
+		static int misses = 0, dirMisses = 0;
+		size_t sl = w.find_last_of("\\/");
+		bool dirLike = w.find('.', sl == std::string::npos ? 0 : sl) == std::string::npos;
+		if (dirLike ? dirMisses++ < 200 : misses++ < 30) log("GetFileAttributesA: no %s'%s' -> '%s'", dirLike ? "directory " : "", ansiToUtf8(w).c_str(), hp.c_str());
 		setLastError(2); SET(0xffffffffu); return;
 	}
 	SET(S_ISDIR(st.st_mode) ? 0x10 : 0x80);
