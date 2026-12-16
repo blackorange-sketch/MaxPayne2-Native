@@ -400,7 +400,7 @@ void applyDeclConstants(const std::vector<uint32_t>& decl)
 struct Prog
 {
 	GLuint id = 0;
-	// uniform locations by the (literal) name's address: no string hashing per draw
+	// uniform locations by the name's address (only string literals / static tables): no string hashing per draw
 	std::vector<std::pair<const char*, GLint>> locs;
 	GLint loc(const char* n)
 	{
@@ -884,11 +884,9 @@ void setUniforms(Prog* p, const Layout& L, int tw, int th)
 	// bump environment matrices (texbem)
 	for (int i = 0; i < 4; i++)
 	{
-		char nm[8];
-		snprintf(nm, sizeof nm, "bem%d", i);
-		if ((l = p->loc(nm)) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVMAT00]), f32(st.tss[i][TSS_BUMPENVMAT00 + 2]), f32(st.tss[i][TSS_BUMPENVMAT00 + 1]), f32(st.tss[i][TSS_BUMPENVMAT00 + 3]));
-		snprintf(nm, sizeof nm, "beml%d", i);
-		if ((l = p->loc(nm)) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVLSCALE]), f32(st.tss[i][TSS_BUMPENVLOFFSET]), 0, 0);
+		static const char* const bem[4] = {"bem0", "bem1", "bem2", "bem3"}, *const beml[4] = {"beml0", "beml1", "beml2", "beml3"};
+		if ((l = p->loc(bem[i])) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVMAT00]), f32(st.tss[i][TSS_BUMPENVMAT00 + 2]), f32(st.tss[i][TSS_BUMPENVMAT00 + 1]), f32(st.tss[i][TSS_BUMPENVMAT00 + 3]));
+		if ((l = p->loc(beml[i])) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVLSCALE]), f32(st.tss[i][TSS_BUMPENVLOFFSET]), 0, 0);
 	}
 	(void)L;
 }
@@ -1089,8 +1087,8 @@ void draw(const DrawCall& d)
 		glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(g->target, g->id);
 		glBindSampler((GLuint)i, samplerFor(i, g));
-		char nm[4] = {'s', (char)('0' + i), 0};
-		GLint l = p->loc(nm);
+		static const char* const sn[8] = {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"};   // loc() keys by address
+		GLint l = p->loc(sn[i]);
 		if (l >= 0) glUniform1i(l, i);
 	}
 
