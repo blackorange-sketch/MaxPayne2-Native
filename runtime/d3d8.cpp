@@ -162,10 +162,179 @@ static void lockRect(Obj* s, uint32_t lockedOut, uint32_t rect, uint32_t flags)
 }
 static uint32_t copies = 0, updates = 0, texLocks = 0;
 // trace of what happens to DXT3 textures (the menu font) and every copy between surfaces
-static int traceLeft = 200;
+static int traceLeft = 30;
 static bool traced(const Obj* o) { const Obj* t = o && o->container ? o->container : o; return t && t->fmt == FMT_DXT3 && t->w >= 64; }
 #define TRACE(...) do { if (traceLeft > 0) { traceLeft--; log(__VA_ARGS__); } } while (0)
 static void dirty(Obj* o) { o->version++; if (o->container) o->container->version++; }
+
+
+// ---- CopyRects between different formats (the e2 driver copies A8R8G8B8 / X8R8G8B8 image surfaces into DXT
+// textures and relies on the runtime to convert): read the source to RGBA8, write it in the destination format
+struct RGBA8 { uint8_t r, g, b, a; };
+static bool readPixel(uint32_t fmt, const uint8_t* p, RGBA8& o)
+{
+	auto x5 = [](uint32_t v) { return (uint8_t)((v << 3) | (v >> 2)); };
+	auto x6 = [](uint32_t v) { return (uint8_t)((v << 2) | (v >> 4)); };
+	auto x4 = [](uint32_t v) { return (uint8_t)(v * 17); };
+	switch (fmt)
+	{
+	case FMT_A8R8G8B8: o = {p[2], p[1], p[0], p[3]}; return true;
+	case FMT_X8R8G8B8: o = {p[2], p[1], p[0], 255}; return true;
+	case FMT_R8G8B8: o = {p[2], p[1], p[0], 255}; return true;
+	case FMT_R5G6B5: { uint32_t v = p[0] | p[1] << 8; o = {x5(v >> 11), x6((v >> 5) & 63), x5(v & 31), 255}; return true; }
+	case FMT_X1R5G5B5: case FMT_A1R5G5B5: { uint32_t v = p[0] | p[1] << 8; o = {x5((v >> 10) & 31), x5((v >> 5) & 31), x5(v & 31), (uint8_t)(fmt == FMT_X1R5G5B5 || (v >> 15) ? 255 : 0)}; return true; }
+	case FMT_A4R4G4B4: { uint32_t v = p[0] | p[1] << 8; o = {x4((v >> 8) & 15), x4((v >> 4) & 15), x4(v & 15), x4(v >> 12)}; return true; }
+	case FMT_A8: o = {255, 255, 255, p[0]}; return true;
+	case FMT_L8: o = {p[0], p[0], p[0], 255}; return true;
+	case FMT_A8L8: o = {p[0], p[0], p[0], p[1]}; return true;
+	}
+	return false;
+}
+static bool writePixel(uint32_t fmt, uint8_t* p, const RGBA8& c)
+{
+	switch (fmt)
+	{
+	case FMT_A8R8G8B8: case FMT_X8R8G8B8: p[0] = c.b; p[1] = c.g; p[2] = c.r; p[3] = fmt == FMT_A8R8G8B8 ? c.a : 255; return true;
+	case FMT_R8G8B8: p[0] = c.b; p[1] = c.g; p[2] = c.r; return true;
+	case FMT_R5G6B5: { uint32_t v = (c.r >> 3) << 11 | (c.g >> 2) << 5 | c.b >> 3; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return true; }
+	case FMT_X1R5G5B5: case FMT_A1R5G5B5: { uint32_t v = (c.a >= 128 || fmt == FMT_X1R5G5B5 ? 0x8000u : 0) | (c.r >> 3) << 10 | (c.g >> 3) << 5 | c.b >> 3; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return true; }
+	case FMT_A4R4G4B4: { uint32_t v = (c.a >> 4) << 12 | (c.r >> 4) << 8 | (c.g >> 4) << 4 | c.b >> 4; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return true; }
+	case FMT_A8: p[0] = c.a; return true;
+	case FMT_L8: p[0] = (uint8_t)((c.r * 77 + c.g * 150 + c.b * 29) >> 8); return true;
+	case FMT_A8L8: p[0] = (uint8_t)((c.r * 77 + c.g * 150 + c.b * 29) >> 8); p[1] = c.a; return true;
+	}
+	return false;
+}
+// DXT colour block: endpoints from the extent along the main axis (bounding-box diagonal), nearest of four
+static void dxtColour(const RGBA8* px, uint8_t* out, bool dxt1)
+{
+	int mn[3] = {255, 255, 255}, mx[3] = {0, 0, 0};
+	bool transparent = false;
+	for (int i = 0; i < 16; i++)
+	{
+		if (dxt1 && px[i].a < 128) { transparent = true; continue; }
+		const uint8_t c[3] = {px[i].r, px[i].g, px[i].b};
+		for (int k = 0; k < 3; k++) { mn[k] = std::min(mn[k], (int)c[k]); mx[k] = std::max(mx[k], (int)c[k]); }
+	}
+	if (mn[0] > mx[0]) { mn[0] = mn[1] = mn[2] = mx[0] = mx[1] = mx[2] = 0; }
+	// pick the box diagonal along the colours: a channel that falls while the widest one rises swaps its ends
+	{
+		int wide = 0;
+		for (int k = 1; k < 3; k++) if (mx[k] - mn[k] > mx[wide] - mn[wide]) wide = k;
+		long cov[3] = {0, 0, 0}, mean[3] = {0, 0, 0}, n = 0;
+		for (int i = 0; i < 16; i++)
+		{
+			if (dxt1 && px[i].a < 128) continue;
+			mean[0] += px[i].r; mean[1] += px[i].g; mean[2] += px[i].b; n++;
+		}
+		if (n)
+		{
+			for (int k = 0; k < 3; k++) mean[k] /= n;
+			for (int i = 0; i < 16; i++)
+			{
+				if (dxt1 && px[i].a < 128) continue;
+				const int c[3] = {px[i].r, px[i].g, px[i].b};
+				for (int k = 0; k < 3; k++) cov[k] += (long)(c[k] - mean[k]) * (c[wide] - mean[wide]);
+			}
+			for (int k = 0; k < 3; k++) if (cov[k] < 0) std::swap(mn[k], mx[k]);
+		}
+	}
+	// inset the box a little (as most fast encoders do)
+	for (int k = 0; k < 3; k++) { int in = (mx[k] - mn[k]) / 16; mn[k] += in; mx[k] -= in; }
+	auto pack = [](const int* c) { return (uint16_t)((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3); };
+	auto unpack = [](uint16_t v, int* c) { c[0] = ((v >> 11) << 3) | (v >> 13); c[1] = (((v >> 5) & 63) << 2) | ((v >> 9) & 3); c[2] = ((v & 31) << 3) | ((v >> 2) & 7); };
+	uint16_t c0 = pack(mx), c1 = pack(mn);
+	bool three = dxt1 && transparent;
+	if (three ? c0 > c1 : c0 < c1) std::swap(c0, c1);
+	if (!three && c0 == c1) { if (c1 > 0) c1--; else c0++; }   // keep 4-colour mode (c0 > c1)
+	int pal[4][3];
+	unpack(c0, pal[0]); unpack(c1, pal[1]);
+	for (int k = 0; k < 3; k++)
+	{
+		if (three) { pal[2][k] = (pal[0][k] + pal[1][k]) / 2; pal[3][k] = 0; }
+		else { pal[2][k] = (2 * pal[0][k] + pal[1][k]) / 3; pal[3][k] = (pal[0][k] + 2 * pal[1][k]) / 3; }
+	}
+	uint32_t idx = 0;
+	for (int i = 0; i < 16; i++)
+	{
+		uint32_t best = 0;
+		if (three && px[i].a < 128) best = 3;
+		else
+		{
+			int bd = 1 << 30;
+			for (int j = 0; j < (three ? 3 : 4); j++)
+			{
+				int dr = px[i].r - pal[j][0], dg = px[i].g - pal[j][1], db = px[i].b - pal[j][2], d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+				if (d < bd) { bd = d; best = j; }
+			}
+		}
+		idx |= best << (2 * i);
+	}
+	out[0] = (uint8_t)c0; out[1] = (uint8_t)(c0 >> 8); out[2] = (uint8_t)c1; out[3] = (uint8_t)(c1 >> 8);
+	for (int k = 0; k < 4; k++) out[4 + k] = (uint8_t)(idx >> (8 * k));
+}
+static void dxt5Alpha(const RGBA8* px, uint8_t* out)
+{
+	int mn = 255, mx = 0;
+	for (int i = 0; i < 16; i++) { mn = std::min(mn, (int)px[i].a); mx = std::max(mx, (int)px[i].a); }
+	out[0] = (uint8_t)mx; out[1] = (uint8_t)mn;
+	int pal[8] = {mx, mn};
+	if (mx > mn) for (int j = 1; j < 7; j++) pal[j + 1] = ((7 - j) * mx + j * mn) / 7;
+	else for (int j = 2; j < 8; j++) pal[j] = mx;
+	uint64_t bits = 0;
+	for (int i = 0; i < 16; i++)
+	{
+		int best = 0, bd = 1 << 30;
+		for (int j = 0; j < 8; j++) { int d = std::abs(px[i].a - pal[j]); if (d < bd) { bd = d; best = j; } }
+		bits |= (uint64_t)best << (3 * i);
+	}
+	for (int k = 0; k < 6; k++) out[2 + k] = (uint8_t)(bits >> (8 * k));
+}
+// convert a rectangle; false if a format is not handled
+static bool convertRect(Obj* s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, Obj* d, uint32_t dx, uint32_t dy)
+{
+	if (isDxt(s->fmt)) return false;
+	uint32_t sbpp = bitsPerPixel(s->fmt) / 8, sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w);
+	RGBA8 probe;
+	if (!sbpp || !readPixel(s->fmt, (const uint8_t*)guest::host(s->data), probe)) return false;
+	w = std::min(w, std::min(s->w - std::min(x, s->w), d->w - std::min(dx, d->w)));
+	h = std::min(h, std::min(s->h - std::min(y, s->h), d->h - std::min(dy, d->h)));
+	if (!w || !h) return true;
+	std::vector<RGBA8> px((size_t)w * h);
+	const uint8_t* sb = (const uint8_t*)guest::host(s->data);
+	for (uint32_t r = 0; r < h; r++)
+		for (uint32_t i = 0; i < w; i++) readPixel(s->fmt, sb + (y + r) * sp + (x + i) * sbpp, px[(size_t)r * w + i]);
+	uint8_t* db = (uint8_t*)guest::host(d->data);
+	if (isDxt(d->fmt))
+	{
+		bool dxt1 = d->fmt == FMT_DXT1, dxt3 = d->fmt == FMT_DXT2 || d->fmt == FMT_DXT3;
+		uint32_t bsz = dxt1 ? 8 : 16;
+		for (uint32_t by = 0; by < (h + 3) / 4; by++)
+			for (uint32_t bx = 0; bx < (w + 3) / 4; bx++)
+			{
+				RGBA8 blk[16];
+				for (int j = 0; j < 16; j++)
+				{
+					uint32_t px_ = std::min(bx * 4 + (j & 3), w - 1), py_ = std::min(by * 4 + (j >> 2), h - 1);
+					blk[j] = px[(size_t)py_ * w + px_];
+				}
+				uint32_t tbx = dx / 4 + bx, tby = dy / 4 + by;
+				if (tbx >= (d->w + 3) / 4 || tby >= (d->h + 3) / 4) continue;
+				uint8_t* o = db + tby * dp + tbx * bsz;
+				if (dxt1) { dxtColour(blk, o, true); continue; }
+				if (dxt3)
+					for (int j = 0; j < 8; j++) o[j] = (uint8_t)((blk[2 * j].a >> 4) | (blk[2 * j + 1].a >> 4) << 4);
+				else dxt5Alpha(blk, o);
+				dxtColour(blk, o + 8, false);
+			}
+		return true;
+	}
+	uint32_t dbpp = bitsPerPixel(d->fmt) / 8;
+	if (!dbpp || !writePixel(d->fmt, db, probe)) return false;
+	for (uint32_t r = 0; r < h; r++)
+		for (uint32_t i = 0; i < w; i++) writePixel(d->fmt, db + (dy + r) * dp + (dx + i) * dbpp, px[(size_t)r * w + i]);
+	return true;
+}
 
 // ---- device creation and state defaults
 State::State()
@@ -482,7 +651,26 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(4));
 		TRACE("d3d8 trace: CopyRects %08x (%ux%u f%u pool %u) -> %08x (%ux%u f%u pool %u%s) rects %u (caller %08x)", ARG(1), s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, s ? s->pool : 0,
 			ARG(4), d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0, d ? d->pool : 0, d && d->container ? " level" : "", ARG(3), guest::load<uint32_t>(c->r[ESP]));
-		if (!s || !d || s->fmt != d->fmt) { SET(s && d ? OK : INVALIDCALL); return; }
+		if (!s || !d) { SET(INVALIDCALL); return; }
+		if (s->fmt != d->fmt)
+		{
+			// different formats: convert (DXT compression included)
+			bool ok = true;
+			if (!ARG(2) || !ARG(3)) ok = convertRect(s, 0, 0, s->w, s->h, d, 0, 0);
+			else
+				for (uint32_t i = 0; i < ARG(3) && ok; i++)
+				{
+					uint32_t r = ARG(2) + 16 * i;
+					uint32_t l = guest::load<uint32_t>(r), t = guest::load<uint32_t>(r + 4), rr = guest::load<uint32_t>(r + 8), b = guest::load<uint32_t>(r + 12);
+					uint32_t dx = ARG(5) ? guest::load<uint32_t>(ARG(5) + 8 * i) : l, dy = ARG(5) ? guest::load<uint32_t>(ARG(5) + 8 * i + 4) : t;
+					ok = convertRect(s, l, t, rr - l, b - t, d, dx, dy);
+				}
+			if (!ok) { static int n = 0; if (n++ < 10) log("d3d8: CopyRects from format %u to %u is not converted", s->fmt, d->fmt); }
+			copies++;
+			dirty(d);
+			SET(OK);
+			return;
+		}
 		uint32_t sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w);
 		// DXT: copy 4x4 blocks (a block row is one "row" of the pitch)
 		bool dxt = isDxt(s->fmt);
