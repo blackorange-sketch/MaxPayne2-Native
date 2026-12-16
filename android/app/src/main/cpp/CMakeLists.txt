@@ -22,5 +22,7 @@ if(FFMPEG_DIR AND EXISTS ${FFMPEG_DIR}/lib/libavcodec.a)
   target_include_directories(mp2native PRIVATE ${FFMPEG_DIR}/include)
   target_compile_definitions(mp2native PRIVATE MP2_FFMPEG=1)
   target_link_libraries(mp2native ${FFMPEG_DIR}/lib/libavformat.a ${FFMPEG_DIR}/lib/libavcodec.a ${FFMPEG_DIR}/lib/libavutil.a m)
+  # FFmpeg's aarch64 assembly addresses its tables directly: bind them inside the library
+  target_link_options(mp2native PRIVATE -Wl,-Bsymbolic)
   message(STATUS "Bink movies: FFmpeg from ${FFMPEG_DIR}")
 endif()
