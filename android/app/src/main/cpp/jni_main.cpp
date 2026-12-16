@@ -65,7 +65,19 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_mp2native_GameActivity_nativePollL
 		std::lock_guard<std::mutex> l(mu);
 		while (!lines.empty() && out.size() < 64 * 1024) { out += lines.front(); out += '\n'; lines.pop_front(); }
 	}
-	return env->NewStringUTF(out.c_str());
+	// NewStringUTF aborts the process on bytes that are not (modified) UTF-8: keep valid 1..3-byte sequences only
+	std::string ok;
+	ok.reserve(out.size());
+	for (size_t i = 0; i < out.size();)
+	{
+		unsigned char ch = (unsigned char)out[i];
+		size_t n = ch < 0x80 ? 1 : (ch & 0xe0) == 0xc0 ? 2 : (ch & 0xf0) == 0xe0 ? 3 : 0;
+		bool good = n > 0 && i + n <= out.size() && !(n == 2 && ch < 0xc2);
+		for (size_t k = 1; good && k < n; k++) good = ((unsigned char)out[i + k] & 0xc0) == 0x80;
+		if (good && ch != 0) { ok.append(out, i, n); i += n; }
+		else { ok += '?'; i++; }
+	}
+	return env->NewStringUTF(ok.c_str());
 }
 
 // the SurfaceView's surface: created / changed (a window) or destroyed (null; returns once the renderer let go)

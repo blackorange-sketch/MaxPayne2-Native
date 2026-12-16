@@ -137,7 +137,13 @@ static std::string pcName(uintptr_t pc)
 	bool ours = dladdr((void*)pc, &di) && di.dli_fname && strstr(di.dli_fname, "mp2native");
 	if (!ours)
 	{
-		if (di.dli_fname) { const char* f = strrchr(di.dli_fname, '/'); return std::string("in ") + (f ? f + 1 : di.dli_fname); }
+		if (di.dli_fname && *di.dli_fname)
+		{
+			const char* f = strrchr(di.dli_fname, '/');
+			std::string n = f ? f + 1 : di.dli_fname;
+			for (char& ch : n) if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7e) ch = '?';
+			return "in " + n;
+		}
 		return "?";
 	}
 	// the nearest lifted function below, if close (lifted bodies are rarely over 256 KB of code)
