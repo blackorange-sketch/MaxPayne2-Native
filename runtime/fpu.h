@@ -94,6 +94,22 @@ static inline unsigned fcmpflags(double a, double b)
 	if (a < b) return 1;
 	return 0x40;
 }
+// FXAM: class of ST(0) in C3 C2 C0, its sign in C1 (an empty register is not tracked: reported by value)
+static inline void fxam(CPU* c)
+{
+	double v = ST(c, 0);
+	uint16_t cc;
+	switch (std::fpclassify(v))
+	{
+	case FP_NAN: cc = 0x0100; break;
+	case FP_INFINITE: cc = 0x0500; break;
+	case FP_ZERO: cc = 0x4000; break;
+	case FP_SUBNORMAL: cc = 0x4400; break;
+	default: cc = 0x0400; break;
+	}
+	if (std::signbit(v)) cc |= 0x0200;
+	c->fcc = cc;
+}
 static inline uint16_t fstatus(CPU* c) { return (uint16_t)(c->fcc | (c->top << 11)); }
 
 // ---- SSE

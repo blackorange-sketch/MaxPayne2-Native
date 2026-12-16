@@ -1299,6 +1299,15 @@ struct Gen
 		}
 		case X86_INS_FXCH: e.line(fmt("{ double t = ST(c, 0); ST(c, 0) = ST(c, %d); ST(c, %d) = t; }", x.op_count ? sti(op(x.op_count - 1)) : 1, x.op_count ? sti(op(x.op_count - 1)) : 1)); break;
 		case X86_INS_FCHS: e.line("ST(c, 0) = -ST(c, 0);"); break;
+		case X86_INS_FTST: e.line("fsetcc(c, ST(c, 0), 0.0);"); break;
+		case X86_INS_FXAM: e.line("fxam(c);"); break;
+		case X86_INS_FPREM: case X86_INS_FPREM1:
+			e.line(id == X86_INS_FPREM ? "ST(c, 0) = fmod(ST(c, 0), ST(c, 1)); c->fcc &= ~0x0400;" : "ST(c, 0) = remainder(ST(c, 0), ST(c, 1)); c->fcc &= ~0x0400;");
+			break;
+		case X86_INS_FICOM: case X86_INS_FICOMP:
+			e.line("fsetcc(c, ST(c, 0), " + std::string(op(0).size == 2 ? "(double)(int16_t)G16(" : "(double)(int32_t)G32(") + e.ea(op(0)) + "));");
+			if (id == X86_INS_FICOMP) e.line("fpop(c);");
+			break;
 		case X86_INS_FABS: e.line("ST(c, 0) = fabs(ST(c, 0));"); break;
 		case X86_INS_FSQRT: e.line("ST(c, 0) = fround(c, sqrt(ST(c, 0)));"); break;
 		case X86_INS_FSIN: e.line("ST(c, 0) = sin(ST(c, 0));"); break;
