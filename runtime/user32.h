@@ -9,6 +9,7 @@ uint32_t send(uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l);    // SendMe
 void post(uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l);        // PostMessage (any host thread)
 uint32_t callProc(uint32_t proc, uint32_t hwnd, uint32_t msg, uint32_t w, uint32_t l);
 uint32_t mainWindow();                                                 // first visible top-level window
+void activate(uint32_t hwnd);   // makes a top-level window active (WM_ACTIVATEAPP, WM_ACTIVATE, focus)
 void setKey(int vk, bool down);
 void setCursorPos(int x, int y);
 }

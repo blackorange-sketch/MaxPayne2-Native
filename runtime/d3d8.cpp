@@ -393,6 +393,7 @@ static void d3dMethod(CPU* c, Obj* o, int m)
 		applyPresent(ARG(5));
 		backend::init();
 		log("d3d8: CreateDevice (behaviour flags %x)", ARG(4));
+		if (ARG(3)) user32::activate(ARG(3));   // the focus window: the game draws only while it is active
 		out(ARG(6), theDevice);
 		SET(OK);
 		return;

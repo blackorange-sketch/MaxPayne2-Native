@@ -305,6 +305,35 @@ IMP_STD(U, EnableWindow, 2)
 	send(ARG(0), 0x000a, ARG(1), 0);   // WM_ENABLE
 	SET(was);
 }
+// activation: the game runs its frame loop only while it is the active application (its WM_ACTIVATEAPP sets the
+// flag that MaxPayne2.exe tests before each frame; inactive, it sleeps 5 ms and loops). The phone has one app:
+// a top-level window that is shown becomes active and the application is active from then on.
+static bool appActive = false;
+void user32::activate(uint32_t h)
+{
+	uint32_t prev;
+	{
+		std::lock_guard<std::recursive_mutex> g(mu);
+		Wnd* x = wnd(h);
+		if (!x || child(*x)) return;
+		prev = active;
+		active = h;
+	}
+	static std::set<uint32_t> told;   // Windows tells every top-level window of the application
+	if (told.insert(h).second)
+	{
+		if (!appActive) log("user32: activating the application (window %08x)", h);
+		appActive = true;
+		send(h, 0x001c, 1, 0);                 // WM_ACTIVATEAPP
+	}
+	if (prev == h) return;
+	send(h, 0x0086, 1, 0);                     // WM_NCACTIVATE
+	send(h, 0x0006, 1, prev);                  // WM_ACTIVATE (WA_ACTIVE)
+	uint32_t old = focus;
+	focus = h;
+	if (old && old != h) send(old, 0x0008, h, 0);   // WM_KILLFOCUS
+	if (old != h) send(h, 0x0007, old, 0);           // WM_SETFOCUS
+}
 IMP_STD(U, ShowWindow, 2)
 {
 	bool was, now;
@@ -315,9 +344,9 @@ IMP_STD(U, ShowWindow, 2)
 		was = x->visible;
 		now = ARG(1) != 0;   // SW_HIDE = 0, everything else shows
 		x->visible = now;
-		if (now && !child(*x)) active = ARG(0);
 	}
 	if (was != now) send(ARG(0), 0x0018, now, 0);   // WM_SHOWWINDOW
+	if (now && ARG(1) != 7 && ARG(1) != 8 && ARG(1) != 4) user32::activate(ARG(0));   // not the SW_SHOWNA / SHOWNOACTIVATE / SHOWMINNOACTIVE forms
 	SET(was);
 }
 IMP_STD(U, ShowOwnedPopups, 2) { SET(1); }
@@ -547,9 +576,9 @@ IMP_STD(U, SetFocus, 1)
 	SET(old);
 }
 IMP_STD(U, GetFocus, 0) { SET(focus); }
-IMP_STD(U, SetActiveWindow, 1) { uint32_t old = active; active = ARG(0); SET(old); }
+IMP_STD(U, SetActiveWindow, 1) { uint32_t old = active; user32::activate(ARG(0)); SET(old); }
 IMP_STD(U, GetActiveWindow, 0) { SET(active ? active : user32::mainWindow()); }
-IMP_STD(U, SetForegroundWindow, 1) { active = ARG(0); SET(1); }
+IMP_STD(U, SetForegroundWindow, 1) { user32::activate(ARG(0)); SET(1); }
 IMP_STD(U, GetForegroundWindow, 0) { SET(active ? active : user32::mainWindow()); }
 IMP_STD(U, SetCapture, 1) { uint32_t old = capture; capture = ARG(0); SET(old); }
 IMP_STD(U, GetCapture, 0) { SET(capture); }

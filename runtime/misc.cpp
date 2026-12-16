@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 // Small DLLs: SHLWAPI, SHELL32, OLE32, OLEAUT32, WINMM (timeGetTime is in kernel32.cpp).
 #include "rt.h"
 
@@ -38,6 +39,41 @@ IMP_ID(SHL, "UrlUnescapeA", UrlUnescapeA, 16) { SET(0); }
 
 // ---- SHELL32
 IMP_ID(SHE, "ShellExecuteExA", ShellExecuteExA, 4) { log("ShellExecuteExA: ignored"); SET(0); }
+// SHGetSpecialFolderPathA(hwnd, path, csidl, create): user folders live in the app's private data folder
+static std::string specialFolder(uint32_t csidl)
+{
+	switch (csidl & 0xff)
+	{
+	case 0x05: return "C:\\Documents and Settings\\Player\\My Documents";          // CSIDL_PERSONAL (saves)
+	case 0x1a: return "C:\\Documents and Settings\\Player\\Application Data";      // CSIDL_APPDATA
+	case 0x1c: return "C:\\Documents and Settings\\Player\\Local Settings\\Application Data";
+	case 0x23: return "C:\\Documents and Settings\\All Users\\Application Data";   // CSIDL_COMMON_APPDATA
+	case 0x10: return "C:\\Documents and Settings\\Player\\Desktop";
+	default: return "";
+	}
+}
+static void makeDirs(const std::string& host)
+{
+	for (size_t i = 1; i <= host.size(); i++) if (i == host.size() || host[i] == '/') mkdir(host.substr(0, i).c_str(), 0777);
+}
+IMP_ID(SHE, "SHGetSpecialFolderPathA", SHGetSpecialFolderPathA, 16)
+{
+	std::string f = specialFolder(ARG(2));
+	log("SHGetSpecialFolderPathA(csidl %x) -> %s", ARG(2), f.empty() ? "(none)" : f.c_str());
+	if (f.empty()) { SET(0); return; }
+	makeDirs(hostPath(f));   // always: the game expects its folders to exist
+	putStr(ARG(1), f);
+	SET(1);
+}
+IMP_ID(SHE, "SHGetFolderPathA", SHGetFolderPathA, 20)
+{
+	std::string f = specialFolder(ARG(1));
+	log("SHGetFolderPathA(csidl %x) -> %s", ARG(1), f.empty() ? "(none)" : f.c_str());
+	if (f.empty()) { SET(0x80004005); return; }
+	makeDirs(hostPath(f));
+	putStr(ARG(4), f);
+	SET(0);
+}
 
 // ---- OLE32 / OLEAUT32
 IMP_ID(OLE, "CoInitialize", CoInitialize, 4) { SET(0); }
