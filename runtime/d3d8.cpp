@@ -161,6 +161,10 @@ static void lockRect(Obj* s, uint32_t lockedOut, uint32_t rect, uint32_t flags)
 	(void)flags;
 }
 static uint32_t copies = 0, updates = 0, texLocks = 0;
+// trace of what happens to DXT3 textures (the menu font) and every copy between surfaces
+static int traceLeft = 200;
+static bool traced(const Obj* o) { const Obj* t = o && o->container ? o->container : o; return t && t->fmt == FMT_DXT3 && t->w >= 64; }
+#define TRACE(...) do { if (traceLeft > 0) { traceLeft--; log(__VA_ARGS__); } } while (0)
 static void dirty(Obj* o) { o->version++; if (o->container) o->container->version++; }
 
 // ---- device creation and state defaults
@@ -438,6 +442,7 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 			if (seen[(uint64_t)t->fmt << 32 | t->usage << 8 | t->pool]++ < 3) log("d3d8: CreateTexture %ux%u, %u levels, format %u, usage %x, pool %u", t->w, t->h, t->levels, t->fmt, t->usage, t->pool);
 		}
 		out(ARG(7), t);
+		if (traced(t)) TRACE("d3d8 trace: CreateTexture %ux%u DXT3 levels %u pool %u -> %08x (caller %08x)", t->w, t->h, t->levels, t->pool, t->addr, guest::load<uint32_t>(c->r[ESP]));
 		SET(OK);
 		return;
 	}
@@ -475,6 +480,8 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	case 28:                                                       // CopyRects(src, rects, n, dst, points)
 	{
 		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(4));
+		TRACE("d3d8 trace: CopyRects %08x (%ux%u f%u pool %u) -> %08x (%ux%u f%u pool %u%s) rects %u (caller %08x)", ARG(1), s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, s ? s->pool : 0,
+			ARG(4), d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0, d ? d->pool : 0, d && d->container ? " level" : "", ARG(3), guest::load<uint32_t>(c->r[ESP]));
 		if (!s || !d || s->fmt != d->fmt) { SET(s && d ? OK : INVALIDCALL); return; }
 		uint32_t sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w);
 		// DXT: copy 4x4 blocks (a block row is one "row" of the pitch)
@@ -505,6 +512,8 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	case 29:                                                       // UpdateTexture(src, dst)
 	{
 		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(2));
+		TRACE("d3d8 trace: UpdateTexture %08x (%ux%u f%u levels %u) -> %08x (%ux%u f%u levels %u)", ARG(1), s ? s->w : 0, s ? s->h : 0, s ? s->fmt : 0, s ? s->levels : 0,
+			ARG(2), d ? d->w : 0, d ? d->h : 0, d ? d->fmt : 0, d ? d->levels : 0);
 		updates++;
 		if (s && d && s->size == d->size) { memcpy(guest::host(d->data), guest::host(s->data), s->size); dirty(d); }
 		else if (s && d && s->fmt == d->fmt && s->faces == d->faces && !s->levelOff.empty() && !d->levelOff.empty())
@@ -722,6 +731,7 @@ static void resourceMethod(CPU* c, Obj* o, int m)
 		uint32_t face = cube ? ARG(1) : 0, level = cube ? ARG(2) : ARG(1), pp = cube ? ARG(3) : ARG(2);
 		if (level >= o->levels || face >= o->faces) { SET(INVALIDCALL); return; }
 		Obj* s = levelSurface(o, face, level);
+		if (traced(o)) TRACE("d3d8 trace: GetSurfaceLevel %08x level %u -> %08x (caller %08x)", o->addr, level, s->addr, guest::load<uint32_t>(c->r[ESP]));
 		addRef(s);
 		out(pp, s);
 		SET(OK);
@@ -735,10 +745,11 @@ static void resourceMethod(CPU* c, Obj* o, int m)
 		Obj* s = levelSurface(o, face, level);
 		lockRect(s, ARG(a), ARG(a + 1), ARG(a + 2));
 		texLocks++;
+		if (traced(o)) TRACE("d3d8 trace: texture %08x LockRect level %u rect %08x flags %x (caller %08x)", o->addr, level, ARG(a + 1), ARG(a + 2), guest::load<uint32_t>(c->r[ESP]));
 		SET(OK);
 		return;
 	}
-	case 17: dirty(o); SET(OK); return;
+	case 17: if (traced(o)) TRACE("d3d8 trace: texture %08x UnlockRect, first bytes %08x %08x", o->addr, guest::load<uint32_t>(o->data), guest::load<uint32_t>(o->data + 4)); dirty(o); SET(OK); return;
 	case 18: dirty(o); SET(OK); return;
 	}
 	SET(NOTAVAILABLE);
@@ -753,8 +764,8 @@ static void surfaceMethod(CPU* c, Obj* s, int m)
 	case 5: SET(0x88760866u); return;
 	case 7: if (s->container) { addRef(s->container); out(ARG(2), s->container); SET(OK); } else { addRef(theDevice); out(ARG(2), theDevice); SET(OK); } return;   // GetContainer
 	case 8: surfaceDesc(ARG(1), s->fmt, 1, s->usage, s->pool, s->w, s->h); SET(OK); return;
-	case 9: lockRect(s, ARG(1), ARG(2), ARG(3)); SET(OK); return;
-	case 10: s->locked = false; dirty(s); SET(OK); return;
+	case 9: lockRect(s, ARG(1), ARG(2), ARG(3)); if (traced(s)) TRACE("d3d8 trace: surface %08x LockRect rect %08x flags %x (caller %08x)", s->addr, ARG(2), ARG(3), guest::load<uint32_t>(c->r[ESP])); SET(OK); return;
+	case 10: s->locked = false; if (traced(s)) TRACE("d3d8 trace: surface %08x UnlockRect, first bytes %08x %08x", s->addr, guest::load<uint32_t>(s->data), guest::load<uint32_t>(s->data + 4)); dirty(s); SET(OK); return;
 	}
 	SET(NOTAVAILABLE);
 }
