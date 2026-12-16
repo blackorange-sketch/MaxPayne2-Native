@@ -435,7 +435,11 @@ bool setCurrentDir(const std::string& win)
 {
 	std::string f = fullWinPath(win);
 	struct stat st;
-	if (stat(hostPath(f).c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
+	std::string hp = hostPath(f);
+	bool isDir = false;
+	int ex = fsc::exists(hp, isDir);
+	if (ex == 0 || (ex == 1 && !isDir)) return false;
+	if (ex < 0 && (stat(hp.c_str(), &st) || !S_ISDIR(st.st_mode))) return false;
 	while (f.size() > 3 && f.back() == '\\') f.pop_back();
 	std::lock_guard<std::mutex> l(cwdMu);
 	cwd = f;

@@ -152,7 +152,7 @@ namespace rt { extern std::atomic<uint32_t> gLowerCallers[64], gLowerKeys[64]; }
 // fscache.cpp: directory index and file contents of the game folder (see there)
 #include <memory>
 #include <sys/stat.h>
-namespace rt { std::string foldName(const std::string& s); }   // case folding of file names (ASCII, Cyrillic)
+namespace rt { std::string foldName(const std::string& s); struct GuestThreadExit { uint32_t code; }; }   // case folding of file names (ASCII, Cyrillic)
 namespace fsc
 {
 struct Entry { std::string name; bool dir; };

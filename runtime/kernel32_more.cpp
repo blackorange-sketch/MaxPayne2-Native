@@ -79,7 +79,8 @@ IMP_STD(K, GetVersion, 0) { SET(0x0a280105u); }   // Windows XP 5.1, build 2600
 IMP_STD(K, IsProcessorFeaturePresent, 1) { uint32_t f = ARG(0); SET(f == 6 /*XMMI*/ || f == 3 /*MMX*/ ? 1 : 0); }
 IMP_STD(K, DebugBreak, 0) { log("DebugBreak from guest %08x", guest::load<uint32_t>(c->r[ESP])); }
 IMP_STD(K, Beep, 2) { SET(1); }
-IMP_STD(K, ExitThread, 1) { fatal("ExitThread(%u): not supported yet", ARG(0)); }
+// ExitThread: unwinds the host stack of this guest thread back to threadMain (kernel32.cpp), which ends it
+IMP_STD(K, ExitThread, 1) { throw rt::GuestThreadExit{ARG(0)}; }
 IMP_STD(K, GetExitCodeProcess, 2) { if (ARG(1)) guest::store<uint32_t>(ARG(1), 259); SET(1); }
 IMP_STD(K, MulDiv, 3)
 {

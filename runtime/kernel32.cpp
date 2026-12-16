@@ -190,7 +190,9 @@ void threadMain(ThreadObj* t)
 	traceRegister(t->tid);
 	cpu.fsbase = tctx.teb;
 	cpu.r[ESP] = top - 16;
-	uint32_t r = callGuestRet(&cpu, t->fn, {t->arg}, 4);
+	uint32_t r;
+	try { r = callGuestRet(&cpu, t->fn, {t->arg}, 4); }
+	catch (const GuestThreadExit& e) { r = e.code; log("thread %u: ExitThread(%u)", t->tid, e.code); }
 	{
 		std::lock_guard<std::mutex> sl(stackMu);
 		freeStacks.push_back(low - 0x10000);   // the guest code of this thread has returned: its stack is free

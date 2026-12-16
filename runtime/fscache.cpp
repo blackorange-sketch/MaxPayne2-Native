@@ -100,6 +100,16 @@ bool child(const std::string& hostDir, const std::string& part, std::string& act
 	return true;
 }
 
+// Empty directories of the original archives did not survive the unpacked release: the game enters a folder
+// named after each definition (database\projectiles\bloodpool_1 next to bloodpool_1.txt) and quits with
+// R_FileException_DirectoryNotFound when it is missing. A missing name with such a definition file next to it
+// counts as an empty directory.
+static bool virtualDir(const std::shared_ptr<Dir>& parent, const std::string& name)
+{
+	if (name.empty() || name.find('.') != std::string::npos) return false;
+	return parent->lower.count(rt::foldName(name + ".txt")) != 0;
+}
+
 int exists(const std::string& hp, bool& isDir)
 {
 	if (!inGame(hp)) return -1;
@@ -107,7 +117,14 @@ int exists(const std::string& hp, bool& isDir)
 	auto d = dirOf(parentOf(hp));
 	if (!d->ok) return 0;
 	auto it = d->exact.find(nameOf(hp));
-	if (it == d->exact.end()) return 0;
+	if (it == d->exact.end())
+	{
+		if (!virtualDir(d, nameOf(hp))) return 0;
+		static int n = 0;
+		if (n++ < 20) rt::log("fscache: '%s' is missing, treated as an empty directory (its .txt is there)", hp.c_str());
+		isDir = true;
+		return 1;
+	}
 	isDir = d->entries[it->second].dir;
 	return 1;
 }
