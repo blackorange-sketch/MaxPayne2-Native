@@ -160,6 +160,7 @@ static void lockRect(Obj* s, uint32_t lockedOut, uint32_t rect, uint32_t flags)
 	s->locked = true;
 	(void)flags;
 }
+static uint32_t copies = 0, updates = 0, texLocks = 0;
 static void dirty(Obj* o) { o->version++; if (o->container) o->container->version++; }
 
 // ---- device creation and state defaults
@@ -475,12 +476,19 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	{
 		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(4));
 		if (!s || !d || s->fmt != d->fmt) { SET(s && d ? OK : INVALIDCALL); return; }
-		uint32_t sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w), bpx = isDxt(s->fmt) ? 0 : bitsPerPixel(s->fmt) / 8;
+		uint32_t sp = pitchOf(s->fmt, s->w), dp = pitchOf(d->fmt, d->w);
+		// DXT: copy 4x4 blocks (a block row is one "row" of the pitch)
+		bool dxt = isDxt(s->fmt);
+		uint32_t bpx = dxt ? (s->fmt == FMT_DXT1 ? 8 : 16) : bitsPerPixel(s->fmt) / 8, g = dxt ? 4 : 1;
+		uint32_t sw = (s->w + g - 1) / g, sh = (s->h + g - 1) / g, dw = (d->w + g - 1) / g, dh = (d->h + g - 1) / g;
 		auto copy = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy) {
-			if (!bpx) { if (s->size == d->size) memcpy(guest::host(d->data), guest::host(s->data), s->size); return; }
-			for (uint32_t r = 0; r < h && y + r < s->h && dy + r < d->h; r++)
-				memcpy(guest::host(d->data + (dy + r) * dp + dx * bpx), guest::host(s->data + (y + r) * sp + x * bpx), std::min(w, std::min(s->w - x, d->w - dx)) * bpx);
+			x /= g; y /= g; dx /= g; dy /= g; w = (w + g - 1) / g; h = (h + g - 1) / g;
+			if (x >= sw || dx >= dw) return;
+			uint32_t n = std::min(w, std::min(sw - x, dw - dx));
+			for (uint32_t r = 0; r < h && y + r < sh && dy + r < dh; r++)
+				memcpy(guest::host(d->data + (dy + r) * dp + dx * bpx), guest::host(s->data + (y + r) * sp + x * bpx), n * bpx);
 		};
+		copies++;
 		if (!ARG(2) || !ARG(3)) copy(0, 0, s->w, s->h, 0, 0);
 		else
 			for (uint32_t i = 0; i < ARG(3); i++)
@@ -497,7 +505,20 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	case 29:                                                       // UpdateTexture(src, dst)
 	{
 		Obj* s = objectAt(ARG(1)); Obj* d = objectAt(ARG(2));
+		updates++;
 		if (s && d && s->size == d->size) { memcpy(guest::host(d->data), guest::host(s->data), s->size); dirty(d); }
+		else if (s && d && s->fmt == d->fmt && s->faces == d->faces && !s->levelOff.empty() && !d->levelOff.empty())
+		{
+			// level counts differ: match levels by size
+			for (uint32_t ls = 0; ls < s->levels; ls++)
+				for (uint32_t ld = 0; ld < d->levels; ld++)
+					if (std::max(1u, s->w >> ls) == std::max(1u, d->w >> ld) && std::max(1u, s->h >> ls) == std::max(1u, d->h >> ld))
+					{
+						uint32_t n = levelSize(s->fmt, std::max(1u, s->w >> ls), std::max(1u, s->h >> ls));
+						memcpy(guest::host(d->data + d->levelOff[ld]), guest::host(s->data + s->levelOff[ls]), n);
+					}
+			dirty(d);
+		}
 		SET(OK);
 		return;
 	}
@@ -713,6 +734,7 @@ static void resourceMethod(CPU* c, Obj* o, int m)
 		if (level >= o->levels) { SET(INVALIDCALL); return; }
 		Obj* s = levelSurface(o, face, level);
 		lockRect(s, ARG(a), ARG(a + 1), ARG(a + 2));
+		texLocks++;
 		SET(OK);
 		return;
 	}
@@ -785,6 +807,22 @@ static void dumpDraw(const DrawCall& d)
 		st.rs[RS_ALPHABLENDENABLE], st.rs[RS_SRCBLEND], st.rs[RS_DESTBLEND], st.rs[RS_ALPHATESTENABLE], st.rs[RS_ALPHAREF],
 		st.rs[RS_ZENABLE], st.rs[RS_ZFUNC], st.rs[RS_CULLMODE], st.rs[RS_TEXTUREFACTOR],
 		st.renderTarget && !st.renderTarget->isBackBuffer ? fmt("%ux%u", st.renderTarget->w, st.renderTarget->h).c_str() : "back", st.rs[RS_LIGHTING] ? " lit" : "");
+	if (t && !t->locked && t->data && t->size)
+	{
+		// what the font / texture holds: share of non-zero bytes, and for DXT3 the share of non-zero alpha
+		const uint8_t* b = (const uint8_t*)guest::host(t->data);
+		uint32_t n = t->levelOff.size() > 1 ? t->levelOff[1] : t->size, nz = 0, az = 0, blocks = 0;
+		for (uint32_t i = 0; i < n; i++) nz += b[i] != 0;
+		if (t->fmt == FMT_DXT3)
+			for (uint32_t i = 0; i + 16 <= n; i += 16, blocks++)
+			{
+				bool any = false;
+				for (int k = 0; k < 8; k++) any |= b[i + k] != 0;
+				az += any;
+			}
+		log("    t0: pool %u usage %x levels %u size %u version %u | non-zero bytes %u of %u, DXT3 blocks with alpha %u of %u | locks %u copies %u updates %u",
+			t->pool, t->usage, t->levels, t->size, t->version, nz, n, az, blocks, texLocks, copies, updates);
+	}
 	// indexed geometry from buffers (FVF): the first three vertices, their colour and where they land on screen
 	if (d.indexed && !d.upVerts && !(st.vs & 1) && st.indices && st.streams[0].vb)
 	{
