@@ -5,6 +5,9 @@
 
 #include "../runtime/cpu.h"
 #include "../runtime/lifted_prelude.h"
+thread_local uint32_t mp2_ring[256];
+thread_local uint32_t mp2_ring_ra[256];
+thread_local uint32_t mp2_ring_pos;
 
 void call_target(CPU*, uint32_t a) { fprintf(stderr, "call_target 0x%x\n", a); exit(3); }
 void unsupported(CPU*, uint32_t va, const char* w) { fprintf(stderr, "unsupported at %08x: %s\n", va, w); exit(2); }

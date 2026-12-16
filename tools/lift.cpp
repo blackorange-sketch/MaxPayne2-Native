@@ -631,7 +631,7 @@ struct Gen
 
 		auto isX = [&](const cs_x86_op& o) { return o.type == X86_OP_REG && o.reg >= X86_REG_XMM0 && o.reg <= X86_REG_XMM7; };
 		auto xi = [&](const cs_x86_op& o) { return (int)(o.reg - X86_REG_XMM0); };
-		auto X = [&](const cs_x86_op& o) { return fmt("c->xmm[%d]", xi(o)); };
+		auto X = [&](const cs_x86_op& o) { return fmt("xm[%d]", xi(o)); };   // locals: see "xmm registers" below
 		auto src128 = [&](const cs_x86_op& o) { return isX(o) ? X(o) : "ld128(" + e.ea(o) + ")"; };
 		auto srcF = [&](const cs_x86_op& o) { return isX(o) ? X(o) + ".f[0]" : "ldf32(" + e.ea(o) + ")"; };
 		auto isST = [&](const cs_x86_op& o) { return o.type == X86_OP_REG && o.reg >= X86_REG_ST0 && o.reg <= X86_REG_ST7; };
@@ -2340,6 +2340,19 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 		for (size_t k = 0; k < ehConts.size(); k++) post += fmt("\tcase 0x%08xu: eh_resume = %zu; break;\n", ehConts[k], k + 1);
 		post += "\tdefault: throw; }\n\tesp = ex.esp; eax = ex.eip;\n\t}\n\t}\n";
 		body = pre + body + post;
+	}
+	// xmm registers: locals of the function (the compiler keeps them in registers instead of re-reading c->xmm
+	// after every guest store), handed over with the general registers at each SAVE / LOAD (calls, exits)
+	if (body.find("xm[") != std::string::npos)
+	{
+		head += "\tX128 xm[8]; XLOAD();\n";
+		auto rep = [&](const std::string& a, const std::string& b) {
+			for (size_t p = 0; (p = body.find(a, p)) != std::string::npos; p += b.size()) body.replace(p, a.size(), b);
+		};
+		rep("SAVE();", "SAVE(); XSAVE();");
+		rep("c->df = df;", "c->df = df; XSAVE();");
+		rep("LOAD();", "LOAD(); XLOAD();");
+		rep("df = (uint8_t)c->df;", "df = (uint8_t)c->df; XLOAD();");
 	}
 	res.code = head + body + "}\n";
 	if (hooked)
