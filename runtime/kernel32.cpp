@@ -34,7 +34,7 @@ std::atomic<uint32_t> bumpThread{rt::ThreadBase};
 uint32_t pebAddr;
 std::map<uint32_t, std::pair<uint32_t, uint32_t>> gWaiting;
 std::map<uint32_t, uint32_t> gWaitEsp, gWaitTop;   // tid -> (handle, timeout) of threads currently blocked in WaitForSingleObject
-std::atomic<uint64_t> gReadCalls{0}, gReadBytes{0}, gWaitCalls{0}, gReadUs{0};
+std::atomic<uint64_t> gReadCalls{0}, gReadBytes{0}, gWaitCalls{0}, gReadUs{0}, gOpens{0}, gOpenBytes{0};
 std::mutex waitMu;               // one lock for all waitable objects
 // Each blocked thread waits on its own condition variable and lists the objects it waits for: a SetEvent wakes only
 // the threads waiting for that object. (One shared condvar + notify_all woke every waiting thread on every
@@ -100,7 +100,9 @@ struct ThreadObj : Waitable
 	bool started = false, suspended = false;
 };
 
-struct FileObj { int fd; std::string path; bool dir = false; };
+// read-only files up to 64 MiB are read whole at open and served from memory: the phone's shared storage (FUSE)
+// is slow for the many small reads of the game's stdio
+struct FileObj { int fd; std::string path; bool dir = false; std::vector<uint8_t> mem; bool cached = false; int64_t pos = 0; };
 struct FindObj { std::vector<std::string> names; size_t pos = 0; std::string dirHost; };
 
 uint32_t lastErrorAddr() { return thisThread().teb + 0x34; }
@@ -722,6 +724,17 @@ static void openFile(CPU* c, const std::string& winPath, uint32_t access, uint32
 		if (verbose() && opened++ < 300) log("open ok: '%s' -> %s%s acc=%08x disp=%u fd=%d", winPath.c_str(), hp.c_str(), isDir ? " (dir)" : "", access, disp, fd);
 	}
 	auto* f = new FileObj{fd, hp, isDir};
+	if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (64 << 20))
+	{
+		auto t0 = std::chrono::steady_clock::now();
+		f->mem.resize((size_t)st.st_size);
+		size_t got = 0;
+		while (got < f->mem.size()) { ssize_t n = read(fd, f->mem.data() + got, f->mem.size() - got); if (n <= 0) break; got += (size_t)n; }
+		if (got == f->mem.size()) f->cached = true; else { f->mem.clear(); f->mem.shrink_to_fit(); lseek(fd, 0, SEEK_SET); }
+		gReadUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+		gOpenBytes += got;
+	}
+	gOpens++;
 	SET(newHandle(f, KFile));
 }
 IMP_STD(K, CreateFileA, 7) { openFile(c, gstr(ARG(0)), ARG(1), ARG(2), ARG(4)); }
@@ -730,6 +743,17 @@ IMP_STD(K, ReadFile, 5)
 {
 	FileObj* f = fileOf(ARG(0));
 	if (!f || f->fd < 0) { SET(0); return; }
+	if (f->cached)
+	{
+		int64_t avail = std::max<int64_t>(0, (int64_t)f->mem.size() - f->pos);
+		uint32_t n = (uint32_t)std::min<int64_t>(avail, ARG(2));
+		if (n) memcpy(guest::host(ARG(1)), f->mem.data() + f->pos, n);
+		f->pos += n;
+		gReadCalls++; gReadBytes += n;
+		if (ARG(3)) guest::store<uint32_t>(ARG(3), n);
+		SET(1);
+		return;
+	}
 	auto rt0 = std::chrono::steady_clock::now();
 	ssize_t n = read(f->fd, guest::host(ARG(1)), ARG(2));
 	gReadUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - rt0).count();
@@ -773,7 +797,9 @@ IMP_STD(K, SetFilePointer, 4)
 	if (!f) { SET(0xffffffff); return; }
 	int64_t off = (int32_t)ARG(1);
 	if (ARG(2)) off |= (int64_t)(int32_t)guest::load<uint32_t>(ARG(2)) << 32;
-	off_t r = lseek(f->fd, off, ARG(3) == 0 ? SEEK_SET : ARG(3) == 1 ? SEEK_CUR : SEEK_END);
+	off_t r;
+	if (f->cached) { int64_t b = ARG(3) == 0 ? 0 : ARG(3) == 1 ? f->pos : (int64_t)f->mem.size(); if (b + off < 0) { setLastError(131); SET(0xffffffff); return; } r = f->pos = b + off; }
+	else r = lseek(f->fd, off, ARG(3) == 0 ? SEEK_SET : ARG(3) == 1 ? SEEK_CUR : SEEK_END);
 	if (ARG(2)) guest::store<uint32_t>(ARG(2), (uint32_t)((uint64_t)r >> 32));
 	SET((uint32_t)r);
 }
@@ -782,7 +808,9 @@ IMP_STD(K, SetFilePointerEx, 5)
 	FileObj* f = fileOf(ARG(0));
 	if (!f) { SET(0); return; }
 	int64_t off = (int64_t)(ARG(1) | (uint64_t)ARG(2) << 32);
-	off_t r = lseek(f->fd, off, ARG(4) == 0 ? SEEK_SET : ARG(4) == 1 ? SEEK_CUR : SEEK_END);
+	off_t r;
+	if (f->cached) { int64_t b = ARG(4) == 0 ? 0 : ARG(4) == 1 ? f->pos : (int64_t)f->mem.size(); if (b + off < 0) { SET(0); return; } r = f->pos = b + off; }
+	else r = lseek(f->fd, off, ARG(4) == 0 ? SEEK_SET : ARG(4) == 1 ? SEEK_CUR : SEEK_END);
 	if (ARG(3)) guest::store<int64_t>(ARG(3), r);
 	SET(1);
 }
@@ -941,6 +969,7 @@ IMP_STD(K, FindClose, 1) { if (auto* fo = (FindObj*)getHandle(ARG(0), KFind)) { 
 namespace rt
 {
 void ioStats(uint64_t& bytes, uint64_t& us, uint64_t& calls) { bytes = gReadBytes; us = gReadUs; calls = gReadCalls; }
+void ioSummary(uint64_t& opens, uint64_t& openBytes, uint64_t& reads, uint64_t& us) { opens = gOpens; openBytes = gOpenBytes; reads = gReadCalls; us = gReadUs; }
 }
 
 // ---- events for other modules (WS2_32 uses kernel events for WSAEVENTs and overlapped completion)

@@ -61,18 +61,19 @@ void traceRegister(uint32_t tid)
 		int i = ringCount.load();
 		if (i < 32) { rings[i] = {mp2_ring, &mp2_ring_pos, tid, mp2_ring_ra, (int)syscall(SYS_gettid)}; ringCount.store(i + 1); }
 	}
-	static std::once_flag once; std::call_once(once, [] { if (verbose()) std::thread(profLoop).detach(); });
+	static std::once_flag once; std::call_once(once, [] { std::thread(profLoop).detach(); });
 }
 // poor man's profiler: every 2 ms record the most recently entered function of each thread
 static std::mutex profMu;
 static std::map<std::pair<uint32_t, uint32_t>, uint32_t> profHist;
 void profDump();
+void ioSummary(uint64_t& opens, uint64_t& openBytes, uint64_t& reads, uint64_t& us);
 static void profLoop()
 {
 	for (int iter = 1;; iter++)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
-		if (iter % 2500 == 0) profDump();   // every ~5 s, also while the game is still loading
+		if (iter % 5000 == 0) profDump();   // every ~10 s, also while the game is still loading
 		std::lock_guard<std::mutex> l(profMu);
 		for (int i = 0; i < ringCount && i < 32; i++)
 		{
@@ -107,6 +108,9 @@ void profDump()
 		log("PROF thread %u samples %u cpu_ms_total %lld top:%s", t.first, total, cpuMs, line.c_str());
 	}
 	profHist.clear();
+	uint64_t opens, openBytes, reads, us;
+	ioSummary(opens, openBytes, reads, us);
+	log("IO opens %llu (%llu MiB read whole), ReadFile calls %llu, time in reads %llu ms", (unsigned long long)opens, (unsigned long long)(openBytes >> 20), (unsigned long long)reads, (unsigned long long)(us / 1000));
 }
 void traceDump()
 {
