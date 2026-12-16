@@ -11,6 +11,13 @@
 #include <map>
 #include <mutex>
 #include <sys/stat.h>
+#include <signal.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <cxxabi.h>
+#include <ucontext.h>
+#include <cstring>
+#include "cpu.h"
 
 #include "rt.h"
 
@@ -52,6 +59,8 @@ namespace rt {
 static struct { uint32_t* ring; uint32_t* pos; uint32_t tid; uint32_t* ra; int ostid; } rings[32];
 static std::atomic<int> ringCount{0};
 static void profLoop();
+void startCpuSampler(uint32_t tid);
+static void cpuSamplesDump();
 void traceRegister(uint32_t tid)
 {
 	// fill the slot first, publish the count afterwards (the profiler thread reads rings[] concurrently)
@@ -62,6 +71,91 @@ void traceRegister(uint32_t tid)
 		if (i < 32) { rings[i] = {mp2_ring, &mp2_ring_pos, tid, mp2_ring_ra, (int)syscall(SYS_gettid)}; ringCount.store(i + 1); }
 	}
 	static std::once_flag once; std::call_once(once, [] { std::thread(profLoop).detach(); });
+	startCpuSampler(tid);
+}
+
+// ---- a real sampling profiler: a CPU-time timer per guest thread sends SIGPROF to that thread every 1 ms of its
+// CPU; the handler records the host program counter. At the dump the PCs are mapped to lifted functions (by the
+// host addresses of lifted_table), else to host symbols (dladdr): what the threads really spend time in.
+static constexpr int kSamples = 1 << 16;
+static std::atomic<uint32_t> sampleIdx{0};
+static uintptr_t samplePc[kSamples];
+static uint32_t sampleTid[kSamples];
+static thread_local uint32_t samplerTid = 0;
+static void onProf(int, siginfo_t*, void* uc)
+{
+	uintptr_t pc = 0;
+#if defined(__aarch64__)
+	pc = (uintptr_t)((ucontext_t*)uc)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+	pc = (uintptr_t)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
+#endif
+	uint32_t i = sampleIdx.fetch_add(1, std::memory_order_relaxed);
+	if (i < kSamples) { samplePc[i] = pc; sampleTid[i] = samplerTid; }
+}
+void startCpuSampler(uint32_t tid)
+{
+	static std::once_flag once;
+	std::call_once(once, [] {
+		struct sigaction sa = {};
+		sa.sa_sigaction = onProf;
+		sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGPROF, &sa, nullptr);
+	});
+	samplerTid = tid;
+	struct sigevent ev = {};
+	ev.sigev_notify = SIGEV_THREAD_ID;
+	ev.sigev_signo = SIGPROF;
+	ev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
+	timer_t t;
+	if (timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &t) != 0) return;
+	struct itimerspec its = {};
+	its.it_interval.tv_nsec = its.it_value.tv_nsec = 1000000;
+	timer_settime(t, 0, &its, nullptr);
+}
+static std::string pcName(uintptr_t pc)
+{
+	static std::vector<std::pair<uintptr_t, uint32_t>> fns;   // host address of each lifted function -> guest address
+	if (fns.empty())
+	{
+		for (unsigned i = 0; i < lifted_count; i++) fns.push_back({(uintptr_t)lifted_table[i].fn, lifted_table[i].addr});
+		std::sort(fns.begin(), fns.end());
+	}
+	Dl_info di;
+	if (dladdr((void*)pc, &di) && di.dli_sname && di.dli_saddr)
+	{
+		// an exported symbol near: runtime and libc code (lifted functions are not exported)
+		std::string n = di.dli_sname;
+		if (n.find("lifted") == std::string::npos && n.rfind("f_", 0) != 0)
+		{
+			int st = 0;
+			if (char* d = abi::__cxa_demangle(n.c_str(), nullptr, nullptr, &st)) { n = d; free(d); size_t p = n.find('('); if (p != std::string::npos) n.resize(p); }
+			return n;
+		}
+	}
+	auto it = std::upper_bound(fns.begin(), fns.end(), std::make_pair(pc, 0xffffffffu));
+	if (it != fns.begin()) { --it; char b[24]; snprintf(b, sizeof b, "g%08x", it->second); return b; }
+	if (dladdr((void*)pc, &di) && di.dli_fname) { const char* f = strrchr(di.dli_fname, '/'); return std::string("in ") + (f ? f + 1 : di.dli_fname); }
+	return "?";
+}
+static void cpuSamplesDump()
+{
+	uint32_t n = std::min<uint32_t>(sampleIdx.load(), kSamples);
+	if (!n) return;
+	std::map<uint32_t, std::map<std::string, uint32_t>> by;
+	for (uint32_t i = 0; i < n; i++) by[sampleTid[i]][pcName(samplePc[i])]++;
+	for (auto& t : by)
+	{
+		std::vector<std::pair<uint32_t, std::string>> v;
+		uint32_t total = 0;
+		for (auto& kv : t.second) { v.push_back({kv.second, kv.first}); total += kv.second; }
+		std::sort(v.rbegin(), v.rend());
+		std::string line;
+		for (size_t k = 0; k < v.size() && k < 14; k++) { char b[96]; snprintf(b, sizeof b, " %s:%u", v[k].second.c_str(), v[k].first); line += b; }
+		log("CPU thread %u, %u ms sampled:%s", t.first, total, line.c_str());
+	}
+	sampleIdx.store(0);
 }
 // poor man's profiler: every 2 ms record the most recently entered function of each thread
 static std::mutex profMu;
@@ -73,7 +167,7 @@ static void profLoop()
 	for (int iter = 1;; iter++)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
-		if (iter % 5000 == 0) profDump();   // every ~10 s, also while the game is still loading
+		if (iter % 5000 == 0) { profDump(); cpuSamplesDump(); }   // every ~10 s, also while the game is still loading
 		std::lock_guard<std::mutex> l(profMu);
 		for (int i = 0; i < ringCount && i < 32; i++)
 		{
