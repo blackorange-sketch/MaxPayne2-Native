@@ -83,10 +83,9 @@ static void release(Obj* o)
 	for (Obj* s : o->surfaces) if (s) { s->container = nullptr; s->ownsData = false; release(s); }
 	if (o->container) return;   // a texture's surface: freed with the texture
 	if (o->ownsData && o->data) gfree(o->data);
-	backend::destroy(o);
 	objects.erase(o->addr);
 	gfree(o->addr);
-	delete o;
+	backend::destroy(o);   // deletes it once the render thread no longer uses it
 }
 
 // textures: all levels (and faces) in one guest block
@@ -834,7 +833,7 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	}
 	case 76: st.vs = ARG(1); st.stateVersion++; SET(OK); return;   // SetVertexShader: FVF or handle
 	case 77: guest::store<uint32_t>(ARG(1), st.vs); SET(OK); return;
-	case 78: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { backend::destroyShader(it->second); delete it->second; st.shaders.erase(it); } SET(OK); return; }
+	case 78: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { Shader* sh_ = it->second; st.shaders.erase(it); backend::destroyShader(sh_); } SET(OK); return; }
 	case 79: case 91:                                              // Set{Vertex,Pixel}ShaderConstant(reg, data, count)
 	{
 		float* dst = m == 79 ? st.vsConst : st.psConst;
@@ -869,7 +868,7 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 	}
 	case 88: st.ps = ARG(1); st.stateVersion++; SET(OK); return;
 	case 89: guest::store<uint32_t>(ARG(1), st.ps); SET(OK); return;
-	case 90: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { backend::destroyShader(it->second); delete it->second; st.shaders.erase(it); } SET(OK); return; }
+	case 90: { auto it = st.shaders.find(ARG(1)); if (it != st.shaders.end()) { Shader* sh_ = it->second; st.shaders.erase(it); backend::destroyShader(sh_); } SET(OK); return; }
 	case 94: case 95: case 96: SET(NOTAVAILABLE); return;          // patches
 	}
 	SET(NOTAVAILABLE);

@@ -1,4 +1,4 @@
-// The OpenGL ES 3 context of the renderer (gles_ctx.cpp). The game thread owns it: d3d8_gl.cpp makes it current
+// The OpenGL ES 3 context of the renderer (gles_ctx.cpp). The render thread owns it (d3d8_rq.cpp): d3d8_gl.cpp makes it current
 // at device creation and draws into an off-screen framebuffer; presenting copies that to the window.
 // Android: the window comes from GameActivity's SurfaceView (setWindow from JNI, any thread).
 // PC (tests, MP2_GLES builds): a surfaceless Mesa context; MP2_DUMP=<dir> writes every 60th frame as a .ppm.
@@ -17,4 +17,7 @@ bool hasExt(const char* name);
 bool hasWindow();
 void setWindow(ANativeWindow* w);              // JNI: surfaceCreated / surfaceChanged (null: surfaceDestroyed, waits)
 uint64_t framesShown();
+// CPU placement: the game thread on the fastest cores (prime), the render thread on the next fastest
+void boostThisThread(bool prime);
+void gameFrame();                              // the game thread finished a frame: performance hints
 }

@@ -46,8 +46,10 @@ using namespace rt;
 
 namespace d3d8
 {
-namespace backend
+namespace glb
 {
+// this file sees the render thread's copy of the device state
+#define st rst
 namespace
 {
 bool ready = false, s3tc = false, gles32 = false, aniso = false;
@@ -186,7 +188,9 @@ GTex* texOf(Obj* t)
 			g->version = t->version;
 		}
 	}
-	if (!g->rt && g->version != t->version && t->kind != Surface)
+	uint32_t sv = 0;
+	const std::vector<uint8_t>* shadow = g->rt || t->kind == Surface ? nullptr : shadowOf(t, &sv);
+	if (shadow && g->version != sv && shadow->size() >= t->size)
 	{
 		glBindTexture(g->target, g->id);
 		glShadowTexTouched();
@@ -196,7 +200,7 @@ GTex* texOf(Obj* t)
 			for (uint32_t l = 0; l < t->levels; l++)
 			{
 				uint32_t w = std::max(1u, t->w >> l), h = std::max(1u, t->h >> l);
-				const uint8_t* src = (const uint8_t*)guest::host(t->data + t->levelOff[f * t->levels + l]);
+				const uint8_t* src = shadow->data() + t->levelOff[f * t->levels + l];
 				GLenum tgt = g->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
 				if (isDxt(t->fmt) && s3tc)
 					glCompressedTexImage2D(tgt, (GLint)l, s3tcFormat(t->fmt), (GLsizei)w, (GLsizei)h, 0, (GLsizei)levelSize(t->fmt, w, h), src);
@@ -206,7 +210,8 @@ GTex* texOf(Obj* t)
 					glTexImage2D(tgt, (GLint)l, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
 				}
 			}
-		g->version = t->version;
+		g->version = sv;
+		shadowUsed(t);
 	}
 	return g;
 }
@@ -1130,7 +1135,7 @@ void resize(uint32_t w, uint32_t h)
 	glShadowReset();
 }
 
-void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
+void clear(uint32_t count, const uint32_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
 {
 	if (!ready) return;
 	int tw, th;
@@ -1147,8 +1152,8 @@ void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float
 	else
 		for (uint32_t i = 0; i < count; i++)
 		{
-			int32_t x1 = (int32_t)guest::load<uint32_t>(rects + 16 * i), y1 = (int32_t)guest::load<uint32_t>(rects + 16 * i + 4);
-			int32_t x2 = (int32_t)guest::load<uint32_t>(rects + 16 * i + 8), y2 = (int32_t)guest::load<uint32_t>(rects + 16 * i + 12);
+			int32_t x1 = (int32_t)rects[4 * i], y1 = (int32_t)rects[4 * i + 1];
+			int32_t x2 = (int32_t)rects[4 * i + 2], y2 = (int32_t)rects[4 * i + 3];
 			x1 = std::max<int32_t>(x1, (int32_t)vp[0]); y1 = std::max<int32_t>(y1, (int32_t)vp[1]);
 			x2 = std::min<int32_t>(x2, (int32_t)(vp[0] + vp[2])); y2 = std::min<int32_t>(y2, (int32_t)(vp[1] + vp[3]));
 			if (x2 <= x1 || y2 <= y1) continue;
@@ -1234,7 +1239,7 @@ void draw(const DrawCall& d)
 		uint32_t stride = up ? d.upStride : st.streams[s].stride;
 		if (up && s == 0)
 		{
-			size_t at = vring.put(guest::host(d.upVerts + upFirst * stride), (size_t)upCount * stride, streamVbo[s]);
+			size_t at = vring.put(gptr(d.upVerts + upFirst * stride), (size_t)upCount * stride, streamVbo[s]);
 			upDyn += (uint64_t)upCount * stride;
 			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;
@@ -1248,7 +1253,7 @@ void draw(const DrawCall& d)
 			uint64_t bytes = (uint64_t)upCount * stride, off = (uint64_t)upFirst * stride;
 			if (off >= vb->size) continue;
 			bytes = std::min<uint64_t>(bytes, vb->size - off);
-			size_t at = vring.put(guest::host(vb->data + (uint32_t)off), (size_t)bytes, streamVbo[s]);
+			size_t at = vring.put(gptr(vb->data + (uint32_t)off), (size_t)bytes, streamVbo[s]);
 			upDyn += bytes;
 			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;
@@ -1258,10 +1263,13 @@ void draw(const DrawCall& d)
 			GBuf* g = (GBuf*)vb->backend;
 			if (!g) { g = new GBuf; vb->backend = g; glGenBuffers(1, &g->id); }
 			sh::bindArray(g->id);
-			if (g->version != vb->version)
+			uint32_t sv = 0;
+			const std::vector<uint8_t>* shadow = shadowOf(vb, &sv);
+			if (shadow && g->version != sv)
 			{
-				glBufferData(GL_ARRAY_BUFFER, vb->size, guest::host(vb->data), GL_STATIC_DRAW);
-				g->version = vb->version;
+				glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)shadow->size(), shadow->data(), GL_STATIC_DRAW);
+				g->version = sv;
+				shadowUsed(vb);
 				upStatic += vb->size; upStaticCount++;
 			}
 			uintptr_t base = d.indexed ? (uintptr_t)st.baseVertex * stride : 0;
@@ -1290,7 +1298,7 @@ void draw(const DrawCall& d)
 	};
 	if (up)
 	{
-		size_t at = iring.put(guest::host(d.upIdx), (size_t)nv * isz);
+		size_t at = iring.put(gptr(d.upIdx), (size_t)nv * isz);
 		upIdx += (uint64_t)nv * isz;
 		drawIdx(at);
 		return;
@@ -1302,7 +1310,7 @@ void draw(const DrawCall& d)
 	{
 		uint64_t off = (uint64_t)d.start * isz, bytes = (uint64_t)nv * isz;
 		if (off + bytes > ib->size) return;
-		size_t at = iring.put(guest::host(ib->data + (uint32_t)off), (size_t)bytes);
+		size_t at = iring.put(gptr(ib->data + (uint32_t)off), (size_t)bytes);
 		upIdx += bytes;
 		drawIdx(at);
 	}
@@ -1311,10 +1319,13 @@ void draw(const DrawCall& d)
 		GBuf* g = (GBuf*)ib->backend;
 		if (!g) { g = new GBuf; ib->backend = g; glGenBuffers(1, &g->id); }
 		sh::bindElem(g->id);
-		if (g->version != ib->version)
+		uint32_t sv = 0;
+		const std::vector<uint8_t>* shadow = shadowOf(ib, &sv);
+		if (shadow && g->version != sv)
 		{
-			glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, guest::host(ib->data), GL_STATIC_DRAW);
-			g->version = ib->version;
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)shadow->size(), shadow->data(), GL_STATIC_DRAW);
+			g->version = sv;
+			shadowUsed(ib);
 			upStatic += ib->size; upStaticCount++;
 		}
 		drawIdx((uintptr_t)d.start * isz);

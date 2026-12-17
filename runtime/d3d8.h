@@ -51,7 +51,8 @@ struct Obj
 	uint32_t level = 0, face = 0;
 	Obj* parent = nullptr;        // device -> IDirect3D8
 	uint32_t version = 1;         // contents changed (unlock): the backend re-uploads
-	void* backend = nullptr;      // backend data (GL texture, buffer...)
+	uint32_t sentVersion = 0;     // the version whose contents went to the render thread
+	void* backend = nullptr;      // backend data (GL texture, buffer...): render thread only
 };
 
 struct Shader
@@ -113,6 +114,10 @@ void draw(const DrawCall& d);
 void present();
 
 // The renderer behind the recorded state (d3d8_null.cpp until the OpenGL ES backend exists).
+// The game thread talks to backend:: (d3d8_rq.cpp): it records commands with snapshots of the state and of the
+// data a draw reads, and a render thread replays them on the GL backend (glb::, d3d8_gl.cpp), which sees its own
+// copy of the state. backend::destroy / destroyShader take ownership: the object is deleted after the render
+// thread is done with it.
 namespace backend
 {
 void init();
@@ -121,6 +126,22 @@ void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float
 void draw(const DrawCall& d);
 void present();
 bool paced();                  // present() waits for the display (else d3d8.cpp paces at 60 Hz)
+void destroy(Obj* o);          // and deletes it
+void destroyShader(Shader* s); // and deletes it
+void runOnRenderThread(void (*fn)(void*), void* arg);   // after the recorded commands, waits (tests, readbacks)
+}
+namespace glb
+{
+extern State rst;              // the render thread's copy of the device state
+const uint8_t* gptr(uint32_t guestAddr);           // the current draw's copy of guest data (vertices, indices)
+const std::vector<uint8_t>* shadowOf(Obj* o, uint32_t* version);   // contents sent for a texture / static buffer, not yet uploaded
+void shadowUsed(Obj* o);                                         // uploaded: the copy can go
+void init();
+void resize(uint32_t w, uint32_t h);
+void clear(uint32_t count, const uint32_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
+void draw(const DrawCall& d);
+void present();
+bool paced();
 void destroy(Obj* o);
 void destroyShader(Shader* s);
 }

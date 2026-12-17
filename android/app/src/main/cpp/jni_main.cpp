@@ -166,5 +166,5 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseBut
 extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeWheel(JNIEnv*, jclass, jint dz) { input::mouseWheel(dz); }
 
 // the game's menu cursor was drawn in the last frame (the touch controls follow it: cursor or game controls)
-namespace d3d8 { namespace backend { extern std::atomic<bool> cursorShown; } }
-extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeCursorShown(JNIEnv*, jclass) { return d3d8::backend::cursorShown.load(); }
+namespace d3d8 { namespace glb { extern std::atomic<bool> cursorShown; } }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeCursorShown(JNIEnv*, jclass) { return d3d8::glb::cursorShown.load(); }

@@ -1,3 +1,4 @@
+#include <unistd.h>
 // d3d8test: draws a few Direct3D 8 scenes through the GLES backend (d3d8_gl.cpp) on the PC (Mesa, surfaceless)
 // and writes them as .ppm files, to check the fixed-function generator, the SM1 translator, textures and states
 // without the game. Usage: d3d8test <out dir>
@@ -42,7 +43,9 @@ static void save(const char* name)
 	int w = (int)st.backW, h = (int)st.backH;
 	std::vector<uint8_t> px((size_t)w * h * 4);
 	extern void readBack(std::vector<uint8_t>&, int, int);
-	readBack(px, w, h);
+	// on the thread that owns the context (the render thread with MP2_RENDER_THREAD=1)
+	struct A { std::vector<uint8_t>* px; int w, h; } a{&px, w, h};
+	backend::runOnRenderThread([](void* p) { A* a = (A*)p; readBack(*a->px, a->w, a->h); }, &a);
 	std::string path = outDir + "/" + name + ".ppm";
 	FILE* f = fopen(path.c_str(), "wb");
 	fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -202,6 +205,8 @@ int main(int argc, char** argv)
 		backend::draw(d2);
 		save("6_min_index");
 	}
-	printf("GL error at the end: 0x%x\n", glGetError());
+	backend::runOnRenderThread([](void*) { printf("GL error at the end: 0x%x\n", glGetError()); }, nullptr);
+	fflush(stdout);
+	_exit(0);   // the render thread (MP2_RENDER_THREAD=1) still waits for work
 	return 0;
 }

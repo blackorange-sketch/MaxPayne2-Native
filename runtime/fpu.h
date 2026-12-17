@@ -41,12 +41,15 @@ static inline X128 ld128(uint32_t a) { return guest::load<X128>(a); }
 static inline void st128(uint32_t a, const X128& v) { guest::store<X128>(a, v); }
 
 // ---- x87
-static inline double& ST(CPU* c, int i) { return c->st[(c->top + i) & 7]; }
-static inline void fpush(CPU* c, double v) { c->top = (c->top - 1) & 7; c->st[c->top] = v; }
-static inline double fpop(CPU* c) { double v = c->st[c->top]; c->top = (c->top + 1) & 7; return v; }
+// The helpers take the CPU or a lifted function's local copy of the x87 state (FpuLocal, same field names): a
+// function that uses the FPU works on locals, which the compiler keeps out of the way of guest memory stores.
+struct FpuLocal { double st[8]; uint32_t top; uint16_t fcw; uint16_t fcc; };
+template <class F> static inline double& ST(F* c, int i) { return c->st[(c->top + i) & 7]; }
+template <class F> static inline void fpush(F* c, double v) { c->top = (c->top - 1) & 7; c->st[c->top] = v; }
+template <class F> static inline double fpop(F* c) { double v = c->st[c->top]; c->top = (c->top + 1) & 7; return v; }
 
 // Precision control: 24-bit mantissa rounds every result to float, which is exact for + - * / sqrt.
-static inline double fround(CPU* c, double x) { return ((c->fcw >> 8) & 3) == 0 ? (double)(float)x : x; }
+template <class F> static inline double fround(F* c, double x) { return ((c->fcw >> 8) & 3) == 0 ? (double)(float)x : x; }
 
 enum { FOP_ADD, FOP_SUB, FOP_MUL, FOP_DIV };
 static inline double fapply(int op, double a, double b)
@@ -55,7 +58,7 @@ static inline double fapply(int op, double a, double b)
 }
 
 // dst = a op b (or b op a when rev); then optionally pop.
-static inline void farith(CPU* c, int op, int dst, double other, bool rev, bool pop)
+template <class F> static inline void farith(F* c, int op, int dst, double other, bool rev, bool pop)
 {
 	double a = ST(c, dst);
 	double r = rev ? fapply(op, other, a) : fapply(op, a, other);
@@ -77,9 +80,9 @@ static inline int64_t fcvt_mode(double x, int bits, int mode)
 	if (!(r >= -lim && r < lim)) return bits == 64 ? INT64_MIN : bits == 32 ? (int64_t)INT32_MIN : (int64_t)INT16_MIN;
 	return (int64_t)r;
 }
-static inline int64_t fcvt(CPU* c, double x, int bits) { return fcvt_mode(x, bits, (c->fcw >> 10) & 3); }
+template <class F> static inline int64_t fcvt(F* c, double x, int bits) { return fcvt_mode(x, bits, (c->fcw >> 10) & 3); }
 
-static inline void fsetcc(CPU* c, double a, double b)
+template <class F> static inline void fsetcc(F* c, double a, double b)
 {
 	if (std::isnan(a) || std::isnan(b)) c->fcc = 0x4500;
 	else if (a > b) c->fcc = 0;
@@ -95,7 +98,7 @@ static inline unsigned fcmpflags(double a, double b)
 	return 0x40;
 }
 // FXAM: class of ST(0) in C3 C2 C0, its sign in C1 (an empty register is not tracked: reported by value)
-static inline void fxam(CPU* c)
+template <class F> static inline void fxam(F* c)
 {
 	double v = ST(c, 0);
 	uint16_t cc;
@@ -110,7 +113,7 @@ static inline void fxam(CPU* c)
 	if (std::signbit(v)) cc |= 0x0200;
 	c->fcc = cc;
 }
-static inline uint16_t fstatus(CPU* c) { return (uint16_t)(c->fcc | (c->top << 11)); }
+template <class F> static inline uint16_t fstatus(F* c) { return (uint16_t)(c->fcc | (c->top << 11)); }
 
 // ---- SSE
 static inline float sse_min(float a, float b) { return a < b ? a : b; }
