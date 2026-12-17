@@ -8,6 +8,7 @@
 #include <android/native_window.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -172,8 +173,70 @@ static void dump(int w, int h)
 	}
 }
 
+// ---- CPU boost for the game thread (the one presenting): it is the bottleneck, a single thread that the
+// scheduler would otherwise move between cores and clock as a light load. Pinned to the fastest cores, and the
+// frame times are reported through the performance hint API so the clocks follow the frame budget.
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+typedef void* (*PFN_getManager)();
+typedef void* (*PFN_createSession)(void*, const int32_t*, size_t, int64_t);
+typedef int (*PFN_reportActual)(void*, int64_t);
+static void* hintSession = nullptr;
+static PFN_reportActual hintReport = nullptr;
+static void boostThisThread()
+{
+	// the cores with the highest maximum clock
+	long best = 0;
+	std::vector<long> mf(16, 0);
+	for (int i = 0; i < 16; i++)
+	{
+		char path[96];
+		snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+		if (FILE* f = fopen(path, "r")) { if (fscanf(f, "%ld", &mf[i]) != 1) mf[i] = 0; fclose(f); }
+		best = std::max(best, mf[i]);
+	}
+	std::string cores;
+	if (best > 0)
+	{
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		for (int i = 0; i < 16; i++) if (mf[i] == best) { CPU_SET(i, &set); cores += std::to_string(i) + " "; }
+		if (sched_setaffinity(0, sizeof set, &set) != 0) cores += "(affinity refused) ";
+	}
+	setpriority(PRIO_PROCESS, 0, -10);
+	// performance hint session (API 33+), looked up so the app still runs on older systems
+	if (void* lib = dlopen("libandroid.so", RTLD_NOW))
+	{
+		auto getManager = (PFN_getManager)dlsym(lib, "APerformanceHint_getManager");
+		auto create = (PFN_createSession)dlsym(lib, "APerformanceHint_createSession");
+		hintReport = (PFN_reportActual)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+		if (getManager && create && hintReport)
+			if (void* m = getManager())
+			{
+				int32_t tid = (int32_t)syscall(SYS_gettid);
+				hintSession = create(m, &tid, 1, 16666667);
+			}
+	}
+	rt::log("cpu: game thread on the fastest cores %s(max %ld MHz), performance hints %s", cores.c_str(), best / 1000, hintSession ? "on" : "not available");
+}
+#endif
+
 bool present(uint32_t tex, int w, int h)
 {
+#ifdef __ANDROID__
+	{
+		static bool boosted = false;
+		if (!boosted) { boosted = true; boostThisThread(); }
+		static auto last = std::chrono::steady_clock::now();
+		auto now = std::chrono::steady_clock::now();
+		if (hintSession) hintReport(hintSession, std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count()));
+		last = now;
+	}
+#endif
 	if (ctx == EGL_NO_CONTEXT) return false;
 	takeWindow();
 	if (surf == EGL_NO_SURFACE) { dump(w, h); return false; }
@@ -198,6 +261,7 @@ bool present(uint32_t tex, int w, int h)
 	glBindVertexArray(blitVao);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, tex);
+	glBindSampler(0, 0);   // the texture's own (linear) filtering, not a sampler the game's last draw left on unit 0
 	glUniform1i(glGetUniformLocation(blitProg, "t"), 0);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	if (!eglSwapBuffers(dpy, surf)) rt::log("gles: eglSwapBuffers failed (0x%x)", eglGetError());
