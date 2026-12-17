@@ -174,9 +174,12 @@ public class GameActivity extends Activity {
         int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
         // always an explicit resolution: the game falls back to 640x480 when its saved one is not offered
         int scale = getIntent().getIntExtra("scale", 100);
-        int ws = getIntent().getIntExtra("widescreen", 1);
-        if (scale > 0) nativeSettings((w * scale / 100) & ~7, (h * scale / 100) & ~7, ws);
-        else nativeSettings(1920, 1080, ws);
+        // the game draws everything as if the screen were 4:3 (and splits its views into viewports on that basis),
+        // so "4:3" renders at 4:3 and shows it with bars; "stretched" fills the screen
+        boolean bars = getIntent().getIntExtra("widescreen", 1) == 1;
+        int rw = bars ? h * 4 / 3 : w;
+        if (scale > 0) nativeSettings((rw * scale / 100) & ~7, (h * scale / 100) & ~7, 0);
+        else nativeSettings(bars ? 1440 : 1920, 1080, 0);
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(padTick);
         handler.postDelayed(modeTick, 1000);

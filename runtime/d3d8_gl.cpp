@@ -51,8 +51,6 @@ namespace backend
 namespace
 {
 bool ready = false, s3tc = false, gles32 = false, aniso = false;
-float wsFactor = 1.f;   // (4/3) / the back buffer's aspect: the widescreen correction
-float rhwScale = 1.f;   // this draw's x scale for pre-transformed vertices
 void glShadowReset();
 void glShadowTexTouched();
 GLuint mainFbo = 0, mainColor = 0, mainDepth = 0;
@@ -902,22 +900,8 @@ void setUniforms(Prog* p, const Layout& L, int tw, int th)
 	p->u4f(p->loc("u_zr"), minZ, maxZ > minZ ? 1.f / (maxZ - minZ) : 1.f, 0, 0);
 	p->um4(p->loc("u_world"), 4, &st.transform[10][0]);
 	p->um4(p->loc("u_view"), 1, st.transform[0]);
-	{
-		// widescreen: the game builds its projections as if the screen were 4:3 (x scale = y scale * 3/4 * the
-		// viewport's aspect over the screen's). Drawing to the back buffer (or a same-size target), make the
-		// pixels square again: Hor+ widens the view, Vert- crops top and bottom.
-		const float* P = st.transform[1];
-		float Q[16];
-		memcpy(Q, P, 64);
-		bool persp = P[11] == 1.f && P[15] == 0.f && P[3] == 0.f && P[7] == 0.f;
-		if (persp && wsFactor != 1.f && tw == mainW && th == mainH)
-		{
-			if (rt::config.widescreen == 1) { Q[0] *= wsFactor; Q[8] *= wsFactor; }
-			else if (rt::config.widescreen == 2) { Q[5] /= wsFactor; Q[9] /= wsFactor; }
-		}
-		p->um4(p->loc("u_proj"), 1, Q);
-	}
-	p->u4f(p->loc("u_ws"), rhwScale, 0, 0, 0);
+	p->um4(p->loc("u_proj"), 1, st.transform[1]);
+	p->u4f(p->loc("u_ws"), 1.f, 0, 0, 0);
 	p->um4(p->loc("u_texm"), 8, &st.transform[2][0]);
 	p->u4fv(p->loc("c"), 96, st.vsConst);
 	p->u4fv(p->loc("pc"), 8, st.psConst);
@@ -1202,32 +1186,6 @@ void draw(const DrawCall& d)
 	else L = fvfLayout(st.vs);
 	Shader* psh = nullptr;
 	if (st.ps) { auto it = st.shaders.find(st.ps); if (it != st.shaders.end()) psh = it->second; }
-
-	// widescreen for the HUD (pre-transformed vertices on the back buffer): squeeze to 4:3 around the centre,
-	// except quads over the whole width (fades, full-screen effects, videos)
-	rhwScale = 1.f;
-	wsFactor = mainH ? (4.f / 3.f) / ((float)mainW / (float)mainH) : 1.f;
-	if (std::fabs(wsFactor - 1.f) < 0.01f) wsFactor = 1.f;
-	if (L.rhw && rt::config.widescreen && wsFactor != 1.f && tw == mainW && th == mainH)
-	{
-		uint32_t stride = d.upVerts ? d.upStride : st.streams[0].stride;
-		uint32_t base = 0, n = 0;
-		if (d.upVerts) { base = d.upVerts; n = d.indexed ? d.minIndex + d.numVertices : primVertices(d.prim, d.count); }
-		else if (Obj* vb = st.streams[0].vb)
-		{
-			uint32_t f0 = d.indexed ? st.baseVertex + d.minIndex : d.start;
-			n = d.indexed ? d.numVertices : primVertices(d.prim, d.count);
-			if ((uint64_t)(f0 + n) * stride <= vb->size) base = vb->data + f0 * stride; else n = 0;
-		}
-		float lo = 1e30f, hi = -1e30f;
-		for (uint32_t i = 0; i < n && i < 4096 && stride; i++)
-		{
-			float x = guest::load<float>(base + i * stride);
-			lo = std::min(lo, x); hi = std::max(hi, x);
-		}
-		bool full = n && lo <= 1.f && hi >= (float)mainW - 1.f;
-		if (n && !full) rhwScale = wsFactor;
-	}
 
 	Prog* p = programFor(L, vsh, psh);
 	if (!p->id) { drawErrors++; return; }
