@@ -1040,22 +1040,14 @@ GLenum glPrim(uint32_t p)
 struct Ring
 {
 	GLuint id = 0; GLenum target = 0; size_t size = 0, pos = 0;
-	size_t put(const void* src, size_t n)
+	size_t put(const void* src, size_t n, GLuint buf = 0)
 	{
+		if (buf) { sh::bindArray(buf); glBufferData(target, (GLsizeiptr)n, src, GL_STREAM_DRAW); return 0; }
+		// one fresh allocation per upload (as before the ring): writing through a mapping went into uncached
+		// memory on Adreno, and the copies in libc became the largest cost of a frame
 		if (target == GL_ARRAY_BUFFER) sh::bindArray(id); else sh::bindElem(id);
-		pos = (pos + 15) & ~(size_t)15;
-		if (pos + n > size)
-		{
-			size = std::max(size, (n + 0xfffff) & ~(size_t)0xfffff);
-			glBufferData(target, (GLsizeiptr)size, nullptr, GL_STREAM_DRAW);
-			pos = 0;
-		}
-		void* m = glMapBufferRange(target, (GLintptr)pos, (GLsizeiptr)n, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
-		if (m) { memcpy(m, src, n); glUnmapBuffer(target); }
-		else glBufferSubData(target, (GLintptr)pos, (GLsizeiptr)n, src);
-		size_t at = pos;
-		pos += n;
-		return at;
+		glBufferData(target, (GLsizeiptr)n, src, GL_STREAM_DRAW);
+		return 0;
 	}
 };
 Ring vring, iring;
@@ -1234,7 +1226,7 @@ void draw(const DrawCall& d)
 		uint32_t stride = up ? d.upStride : st.streams[s].stride;
 		if (up && s == 0)
 		{
-			size_t at = vring.put(guest::host(d.upVerts + upFirst * stride), (size_t)upCount * stride);
+			size_t at = vring.put(guest::host(d.upVerts + upFirst * stride), (size_t)upCount * stride, streamVbo[s]);
 			upDyn += (uint64_t)upCount * stride;
 			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;
@@ -1248,7 +1240,7 @@ void draw(const DrawCall& d)
 			uint64_t bytes = (uint64_t)upCount * stride, off = (uint64_t)upFirst * stride;
 			if (off >= vb->size) continue;
 			bytes = std::min<uint64_t>(bytes, vb->size - off);
-			size_t at = vring.put(guest::host(vb->data + (uint32_t)off), (size_t)bytes);
+			size_t at = vring.put(guest::host(vb->data + (uint32_t)off), (size_t)bytes, streamVbo[s]);
 			upDyn += bytes;
 			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;

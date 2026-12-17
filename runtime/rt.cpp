@@ -143,7 +143,13 @@ static std::string pcName(uintptr_t pc, const std::vector<Mod>& mods)
 	const Mod* m = nullptr;
 	for (auto& x : mods) if (pc >= x.lo && pc < x.hi) { m = &x; break; }
 	if (!m) return "?";
-	if (m->name.find("mp2native") == std::string::npos && m->name.find("mp2run") == std::string::npos) return "in " + m->name;
+	if (m->name.find("mp2native") == std::string::npos && m->name.find("mp2run") == std::string::npos)
+	{
+		// inside a loaded library's code: its exported symbol (libc's memcpy / memset and the like)
+		Dl_info li;
+		if (m->name == "libc.so" && dladdr((void*)pc, &li) && li.dli_sname) return std::string("libc:") + li.dli_sname;
+		return "in " + m->name;
+	}
 	// our own code: exported runtime symbols by dladdr, else the nearest lifted function below
 	Dl_info di;
 	if (dladdr((void*)pc, &di) && di.dli_sname && di.dli_saddr)
