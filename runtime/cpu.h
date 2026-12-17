@@ -6,10 +6,15 @@
 
 #include "guest.h"
 
+typedef float v4f __attribute__((vector_size(16)));      // NEON / SSE vectors (GCC and clang vector extensions)
+typedef uint32_t v4u __attribute__((vector_size(16)));
+typedef int32_t v4i __attribute__((vector_size(16)));
 struct X128
 {
 	union
 	{
+		v4f v;          // whole-register operations: one NEON instruction instead of four lanes
+		v4u uv;
 		float f[4];
 		uint32_t u[4];
 		int32_t i[4];

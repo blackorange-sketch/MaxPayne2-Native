@@ -1217,6 +1217,13 @@ struct Gen
 		case X86_INS_ADDPS: case X86_INS_SUBPS: case X86_INS_MULPS: case X86_INS_DIVPS: case X86_INS_MINPS: case X86_INS_MAXPS:
 		case X86_INS_SQRTPS: case X86_INS_RCPPS: case X86_INS_RSQRTPS:
 		{
+			if (id == X86_INS_ADDPS || id == X86_INS_SUBPS || id == X86_INS_MULPS || id == X86_INS_DIVPS)
+			{
+				// whole vector (NEON fadd / fsub / fmul / fdiv .4s): same IEEE results per lane
+				const char* o = id == X86_INS_ADDPS ? "+" : id == X86_INS_SUBPS ? "-" : id == X86_INS_MULPS ? "*" : "/";
+				e.line("{ X128 b = " + src128(op(1)) + "; " + X(op(0)) + ".v = " + X(op(0)) + ".v " + o + " b.v; }");
+				break;
+			}
 			std::string d = X(op(0)) + ".f[k]";
 			std::string r = id == X86_INS_ADDPS ? d + " + b.f[k]" : id == X86_INS_SUBPS ? d + " - b.f[k]" : id == X86_INS_MULPS ? d + " * b.f[k]" : id == X86_INS_DIVPS ? d + " / b.f[k]"
 				: id == X86_INS_MINPS ? "sse_min(" + d + ", b.f[k])" : id == X86_INS_MAXPS ? "sse_max(" + d + ", b.f[k])" : id == X86_INS_SQRTPS ? "sqrtf(b.f[k])"
@@ -1230,7 +1237,10 @@ struct Gen
 			if (!isX(op(0))) { ok = false; break; }
 			const char* o = (id == X86_INS_ANDPS || id == X86_INS_PAND) ? "a & b.u[k]" : (id == X86_INS_ORPS || id == X86_INS_POR) ? "a | b.u[k]"
 				: (id == X86_INS_ANDNPS || id == X86_INS_PANDN) ? "~a & b.u[k]" : "a ^ b.u[k]";
-			e.line("{ X128 b = " + src128(op(1)) + "; for (int k = 0; k < 4; k++) { uint32_t a = " + X(op(0)) + ".u[k]; " + X(op(0)) + ".u[k] = " + o + "; } }");
+			const char* vo = (id == X86_INS_ANDPS || id == X86_INS_PAND) ? "a & b.uv" : (id == X86_INS_ORPS || id == X86_INS_POR) ? "a | b.uv"
+				: (id == X86_INS_ANDNPS || id == X86_INS_PANDN) ? "~a & b.uv" : "a ^ b.uv";
+			(void)o;
+			e.line("{ X128 b = " + src128(op(1)) + "; v4u a = " + X(op(0)) + ".uv; " + X(op(0)) + ".uv = " + vo + "; }");
 			break;
 		}
 		case X86_INS_COMISS: case X86_INS_UCOMISS:
@@ -1245,16 +1255,14 @@ struct Gen
 		{
 			unsigned im = (unsigned)op(2).imm & 0xff;
 			e.line("{ X128 d = " + X(op(0)) + ", s = " + src128(op(1)) + ";");
-			e.line(fmt("%s.f[0] = d.f[%u]; %s.f[1] = d.f[%u]; %s.f[2] = s.f[%u]; %s.f[3] = s.f[%u]; }",
-				X(op(0)).c_str(), im & 3, X(op(0)).c_str(), (im >> 2) & 3, X(op(0)).c_str(), (im >> 4) & 3, X(op(0)).c_str(), (im >> 6) & 3));
+			e.line(fmt("%s.v = SHUF4(d.v, s.v, %u, %u, %u, %u); }", X(op(0)).c_str(), im & 3, (im >> 2) & 3, 4 + ((im >> 4) & 3), 4 + ((im >> 6) & 3)));
 			break;
 		}
 		case X86_INS_UNPCKLPS: case X86_INS_UNPCKHPS:
 		{
 			int b0 = id == X86_INS_UNPCKLPS ? 0 : 2;
 			e.line("{ X128 d = " + X(op(0)) + ", s = " + src128(op(1)) + ";");
-			e.line(fmt("%s.f[0] = d.f[%d]; %s.f[1] = s.f[%d]; %s.f[2] = d.f[%d]; %s.f[3] = s.f[%d]; }",
-				X(op(0)).c_str(), b0, X(op(0)).c_str(), b0, X(op(0)).c_str(), b0 + 1, X(op(0)).c_str(), b0 + 1));
+			e.line(fmt("%s.v = SHUF4(d.v, s.v, %d, %d, %d, %d); }", X(op(0)).c_str(), b0, 4 + b0, b0 + 1, 4 + b0 + 1));
 			break;
 		}
 		case X86_INS_CMPPS: case X86_INS_CMPSS:

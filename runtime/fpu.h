@@ -131,6 +131,11 @@ template <class F> static inline void fxamv(F* c, double v)
 template <class F> static inline uint16_t fstatus(F* c) { return (uint16_t)(c->fcc | (c->top << 11)); }
 
 // ---- SSE
+#if defined(__clang__)
+#define SHUF4(a, b, i0, i1, i2, i3) __builtin_shufflevector((a), (b), i0, i1, i2, i3)
+#else
+#define SHUF4(a, b, i0, i1, i2, i3) __builtin_shuffle((a), (b), (v4i){i0, i1, i2, i3})
+#endif
 static inline float sse_min(float a, float b) { return a < b ? a : b; }
 static inline float sse_max(float a, float b) { return a > b ? a : b; }
 static inline int32_t sse_cvtt(float x) { return (x >= -2147483648.0f && x < 2147483648.0f) ? (int32_t)x : INT32_MIN; }
