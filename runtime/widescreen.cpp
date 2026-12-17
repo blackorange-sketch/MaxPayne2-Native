@@ -198,6 +198,7 @@ constexpr uint32_t PIECES = 3;
 uint32_t scopeOverlay = 0, scopePiece = 0;
 bool scopeEvery = false;
 std::unordered_map<uint32_t, uint32_t> scopePieces;
+std::unordered_set<uint32_t> keepSprites;        // full-screen sprites that stay 4:3 (the scope overlay itself)
 bool scopeFilled() { return scopeEvery && !scopePieces.empty(); }
 
 std::string scriptPath()
@@ -221,10 +222,14 @@ void registerObj(uint32_t o)
 {
 	if (!hudScript) return;
 	std::string p = scriptPath();
-	if (scopePiece && isSame(p, "Weapons/Overlay/SpriteWindow")) { scopePieces[o] = scopePiece; return; }
+	if (isSame(p, "Weapons/Overlay/SpriteWindow"))
+	{
+		if (scopePiece) scopePieces[o] = scopePiece; else keepSprites.insert(o);
+		return;
+	}
 	for (auto& [b, d] : kAnchors) if (isIn(p, b)) { elements[o] = d; return; }
 }
-void unregisterObj(uint32_t o) { elements.erase(o); scopePieces.erase(o); }
+void unregisterObj(uint32_t o) { elements.erase(o); scopePieces.erase(o); keepSprites.erase(o); }
 float hudOffsetOf(uint32_t o)
 {
 	if (elements.empty() || S.hudOffset == 0 || (sniperScopeOn() && !scopeFilled())) return 0;
@@ -394,12 +399,18 @@ void mp2_mid(CPU* c, int id)
 	switch (id)
 	{
 	case SPRITE_CORNERS:   // fades and flashes: [esp+30h] left, [esp+1Ch] right, [esp+2Ch] top, [esp+20h] bottom
-		if (c->r[ESI] == fadeSprite && fadeSprite)
+	{
+		// the HUD fade layer, and any other sprite covering the whole 640x480 screen (tints and overlays of
+		// scenes, like the hospital dream's), cover the whole widescreen; the sniper scope's own window stays
+		uint32_t o = c->r[ESI];
+		bool full = gf(esp + 0x30) <= 0.5f && gf(esp + 0x1C) >= 639.5f && gf(esp + 0x2C) <= 0.5f && gf(esp + 0x20) >= 479.5f;
+		if ((o == fadeSprite && fadeSprite) || (full && !keepSprites.count(o) && !scopePieces.count(o)))
 		{
 			sf(esp + 0x30, gf(esp + 0x30) - S.extX); sf(esp + 0x1C, gf(esp + 0x1C) + S.extX);
 			sf(esp + 0x2C, gf(esp + 0x2C) - S.extY); sf(esp + 0x20, gf(esp + 0x20) + S.extY);
 		}
 		return;
+	}
 	case POSTFX_WARP: keepOriginal(g32(c->r[ECX] + 0x10)); return;
 	case SHADOW_RENDER:
 	{
