@@ -29,11 +29,22 @@ public class GameActivity extends Activity {
     static native void nativeSurface(Object surface);
     static native long nativeFramesShown();
     static native void nativeTouch(int action, float x, float y, int viewW, int viewH);
-    static native void nativeSettings(int renderW, int renderH);
+    static native void nativeSettings(int renderW, int renderH, int widescreen);
     static native void nativeKey(int dik, boolean down);
     static native void nativeMouseMove(int dx, int dy);
     static native void nativeMouseButton(int button, boolean down);
     static native void nativeWheel(int dz);
+    static native boolean nativeCursorShown();
+    private boolean lastCursor = true;
+    private final Runnable modeTick = new Runnable() {
+        @Override public void run() {
+            // menus show the game's cursor: then a finger is the mouse; otherwise the game controls
+            boolean cur = nativeCursorShown();
+            if (cur != lastCursor && !controls.recentlyToggled()) controls.setGameMode(!cur);
+            lastCursor = cur;
+            handler.postDelayed(this, 150);
+        }
+    };
 
     private TouchControls controls;
     private float padSens = 1f;
@@ -163,10 +174,12 @@ public class GameActivity extends Activity {
         int w = Math.max(dm.widthPixels, dm.heightPixels), h = Math.min(dm.widthPixels, dm.heightPixels);
         // always an explicit resolution: the game falls back to 640x480 when its saved one is not offered
         int scale = getIntent().getIntExtra("scale", 100);
-        if (scale > 0) nativeSettings((w * scale / 100) & ~7, (h * scale / 100) & ~7);
-        else nativeSettings(1920, 1080);
+        int ws = getIntent().getIntExtra("widescreen", 1);
+        if (scale > 0) nativeSettings((w * scale / 100) & ~7, (h * scale / 100) & ~7, ws);
+        else nativeSettings(1920, 1080, ws);
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(padTick);
+        handler.postDelayed(modeTick, 1000);
         handler.post(new Runnable() {
             @Override public void run() {
                 String s = nativePollLog();

@@ -66,6 +66,9 @@ public class TouchControls extends View {
     }
 
     public boolean gameMode() { return gameMode; }
+    private long toggledAt = 0;
+    // a mode the player picked with the corner button wins over the automatic switch for a few seconds
+    public boolean recentlyToggled() { return android.os.SystemClock.uptimeMillis() - toggledAt < 4000; }
     public void setGameMode(boolean g) { if (gameMode != g) { releaseAll(); gameMode = g; invalidate(); } }
 
     private void layoutButtons() {
@@ -146,7 +149,7 @@ public class TouchControls extends View {
 
     private void down(int id, float x, float y) {
         Btn b = hit(x, y);
-        if (b == modeBtn) { setGameMode(!gameMode); return; }
+        if (b == modeBtn) { setGameMode(!gameMode); toggledAt = android.os.SystemClock.uptimeMillis(); return; }
         if (!gameMode) {
             if (cursorPointer < 0) { cursorPointer = id; GameActivity.nativeTouch(0, x, y, getWidth(), getHeight()); }
             return;

@@ -143,6 +143,15 @@ public class LauncherActivity extends Activity {
             prefs.edit().putInt("scale", k).apply();
             res.setText(scaleText(k));
         }), new LinearLayout.LayoutParams(dp(150), dp(40)));
+        p.addView(heading("Widescreen"));
+        TextView wsl = label("", 13, TEXT, false, 0);
+        wsl.setText(WS[prefs.getInt("widescreen", 1)]);
+        p.addView(wsl);
+        p.addView(button("CHANGE", false, v -> {
+            int k = (prefs.getInt("widescreen", 1) + 1) % WS.length;
+            prefs.edit().putInt("widescreen", k).apply();
+            wsl.setText(WS[k]);
+        }), new LinearLayout.LayoutParams(dp(150), dp(40)));
         p.addView(heading("Checks"));
         checks = label("", 13, TEXT, false, 0);
         checks.setLineSpacing(dp(3), 1f);
@@ -201,6 +210,7 @@ public class LauncherActivity extends Activity {
 
     // render resolution: a share of the screen's own size (its aspect), or the game's 1920x1080
     static final int[] SCALES = {100, 85, 75, 66, 50, 0};
+    static final String[] WS = {"Stretched (as the game draws 4:3)", "Hor+ — wider view, HUD in 4:3 (recommended)", "Vert- — cropped top and bottom, HUD in 4:3"};
     private String scaleText(int k) {
         if (SCALES[k] == 0) return "1920 x 1080 (the game's setting)";
         DisplayMetrics dm = new DisplayMetrics();
@@ -321,7 +331,7 @@ public class LauncherActivity extends Activity {
         if (!storageOk()) { requestStorage(); return; }
         if (!new File(gameRoot(), "MaxPayne2.exe").exists()) { pickFolder(); return; }
         startActivity(new Intent(this, GameActivity.class).putExtra("game", gameRoot())
-                .putExtra("scale", SCALES[prefs.getInt("scale", 0)])
+                .putExtra("scale", SCALES[prefs.getInt("scale", 0)]).putExtra("widescreen", prefs.getInt("widescreen", 1))
                 .putExtra("lookSens", prefs.getInt("lookSens", 100)).putExtra("padSens", prefs.getInt("padSens", 100))
                 .putExtra("padAlpha", prefs.getInt("padAlpha", 55)).putExtra("padSize", prefs.getInt("padSize", 100)));
     }

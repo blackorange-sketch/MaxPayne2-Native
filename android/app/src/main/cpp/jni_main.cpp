@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <pthread.h>
 
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -114,8 +115,9 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeTouch(JN
 }
 
 // ---- launcher settings: render resolution (the game's "Display Width / Height"), before nativeStart
-extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeSettings(JNIEnv*, jclass, jint renderW, jint renderH)
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeSettings(JNIEnv*, jclass, jint renderW, jint renderH, jint widescreen)
 {
+	rt::config.widescreen = widescreen;
 	rt::config.renderW = renderW > 0 ? (uint32_t)renderW : 0;
 	rt::config.renderH = renderH > 0 ? (uint32_t)renderH : 0;
 }
@@ -162,3 +164,7 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseBut
 	user32::setKey(b == 0 ? 1 : b == 1 ? 2 : 4, down);
 }
 extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeWheel(JNIEnv*, jclass, jint dz) { input::mouseWheel(dz); }
+
+// the game's menu cursor was drawn in the last frame (the touch controls follow it: cursor or game controls)
+namespace d3d8 { namespace backend { extern std::atomic<bool> cursorShown; } }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_mp2native_GameActivity_nativeCursorShown(JNIEnv*, jclass) { return d3d8::backend::cursorShown.load(); }
