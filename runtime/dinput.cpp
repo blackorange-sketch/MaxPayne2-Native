@@ -229,6 +229,8 @@ void dispatch(CPU* c)
 				uint32_t q = arr + got * objSize;
 				guest::store<uint32_t>(q, e.ofs); guest::store<uint32_t>(q + 4, e.data);
 				guest::store<uint32_t>(q + 8, e.time); guest::store<uint32_t>(q + 12, e.seq);
+				static int seen = 0;
+				if (d.mouse && e.ofs >= 12 && e.ofs < 20 && seen < 12) { seen++; rt::log("dinput: the game read mouse button %u %s", e.ofs - 12, e.data ? "down" : "up"); }
 				if (objSize > 16) memset(guest::host(q + 16), 0, objSize - 16);
 			}
 		if (arr && !(flags & 1)) d.queue.erase(d.queue.begin(), d.queue.begin() + got);

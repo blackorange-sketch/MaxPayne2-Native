@@ -167,8 +167,17 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeKey(JNIE
 extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseMove(JNIEnv*, jclass, jint dx, jint dy) { input::mouseMove(dx, dy); }
 extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeMouseButton(JNIEnv*, jclass, jint b, jboolean down)
 {
+	static int logged = 0;
+	if (logged < 12) { logged++; rt::log("input: mouse button %d %s", (int)b, down ? "down" : "up"); }
 	input::mouseButton(b, down);
 	user32::setKey(b == 0 ? 1 : b == 1 ? 2 : 4, down);
+}
+// a note from the Java side (touch control mode switches) into the log
+extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeNote(JNIEnv* env, jclass, jstring msg)
+{
+	const char* m = env->GetStringUTFChars(msg, nullptr);
+	rt::log("%s", m);
+	env->ReleaseStringUTFChars(msg, m);
 }
 extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeWheel(JNIEnv*, jclass, jint dz) { input::mouseWheel(dz); }
 

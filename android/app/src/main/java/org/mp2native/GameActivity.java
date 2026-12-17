@@ -33,6 +33,7 @@ public class GameActivity extends Activity {
     static native void nativeKey(int dik, boolean down);
     static native void nativeMouseMove(int dx, int dy);
     static native void nativeMouseButton(int button, boolean down);
+    static native void nativeNote(String msg);
     static native void nativeWheel(int dz);
     static native boolean nativeCursorShown();
     private boolean lastCursor = true;
@@ -40,7 +41,10 @@ public class GameActivity extends Activity {
         @Override public void run() {
             // menus show the game's cursor: then a finger is the mouse; otherwise the game controls
             boolean cur = nativeCursorShown();
-            if (cur != lastCursor && !controls.recentlyToggled()) controls.setGameMode(!cur);
+            if (cur != lastCursor && !controls.recentlyToggled()) {
+                controls.setGameMode(!cur);
+                nativeNote(cur ? "touch: the game shows its cursor, controls in cursor mode" : "touch: no cursor, game controls");
+            }
             lastCursor = cur;
             handler.postDelayed(this, 150);
         }

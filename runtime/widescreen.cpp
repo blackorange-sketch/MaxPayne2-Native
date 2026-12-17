@@ -400,11 +400,11 @@ void mp2_mid(CPU* c, int id)
 	{
 	case SPRITE_CORNERS:   // fades and flashes: [esp+30h] left, [esp+1Ch] right, [esp+2Ch] top, [esp+20h] bottom
 	{
-		// the HUD fade layer, and in the game (not the menus, whose pictures would stretch) any sprite covering the whole 640x480 screen (tints, overlays of
+		// the HUD fade layer, and over a rendered game view (not menus or loading screens, whose pictures would stretch) any sprite covering the whole 640x480 screen (tints, overlays of
 		// scenes, like the hospital dream's), cover the whole widescreen; the sniper scope's own window stays
 		uint32_t o = c->r[ESI];
 		bool full = gf(esp + 0x30) <= 0.5f && gf(esp + 0x1C) >= 639.5f && gf(esp + 0x2C) <= 0.5f && gf(esp + 0x20) >= 479.5f;
-		if ((o == fadeSprite && fadeSprite) || (full && modeName == "game" && !keepSprites.count(o) && !scopePieces.count(o)))
+		if ((o == fadeSprite && fadeSprite) || (full && gameViewRendered && !keepSprites.count(o) && !scopePieces.count(o)))
 		{
 			sf(esp + 0x30, gf(esp + 0x30) - S.extX); sf(esp + 0x1C, gf(esp + 0x1C) + S.extX);
 			sf(esp + 0x2C, gf(esp + 0x2C) - S.extY); sf(esp + 0x20, gf(esp + 0x20) + S.extY);
@@ -472,7 +472,7 @@ void mp2_mid(CPU* c, int id)
 		else if (overlayBorders) borders43(1);
 		gameViewRendered = false;
 		return;
-	case LOADING_BARS: refreshScreen(); borders43(1); return;
+	case LOADING_BARS: refreshScreen(); borders43(1); gameViewRendered = false; return;
 	case MOVIE_RECT:
 	{
 		// the Bink size in ebp, the driver and the destination on the stack: the movie fitted into the 4:3 area
