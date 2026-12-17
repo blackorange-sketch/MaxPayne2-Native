@@ -50,6 +50,8 @@ namespace backend
 namespace
 {
 bool ready = false, s3tc = false, gles32 = false, aniso = false;
+void glShadowReset();
+void glShadowTexTouched();
 GLuint mainFbo = 0, mainColor = 0, mainDepth = 0;
 int mainW = 0, mainH = 0;
 GLuint vao = 0, streamVbo[16] = {}, streamIbo = 0;
@@ -171,6 +173,7 @@ GTex* texOf(Obj* t)
 		g->w = t->w; g->h = t->h; g->levels = t->kind == Surface ? 1 : t->levels;
 		glGenTextures(1, &g->id);
 		glBindTexture(g->target, g->id);
+		glShadowTexTouched();
 		glTexParameteri(g->target, GL_TEXTURE_MAX_LEVEL, (GLint)g->levels - 1);
 		if (g->rt)
 		{
@@ -185,6 +188,7 @@ GTex* texOf(Obj* t)
 	if (!g->rt && g->version != t->version && t->kind != Surface)
 	{
 		glBindTexture(g->target, g->id);
+		glShadowTexTouched();
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 		std::vector<uint8_t> rgba;
 		for (uint32_t f = 0; f < t->faces; f++)
@@ -217,6 +221,7 @@ GTex* rtSurface(Obj* s)
 		g->rt = true; g->w = s->w; g->h = s->h;
 		glGenTextures(1, &g->id);
 		glBindTexture(GL_TEXTURE_2D, g->id);
+		glShadowTexTouched();
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)s->w, (GLsizei)s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	}
@@ -410,7 +415,65 @@ struct Prog
 		locs.push_back({n, l});
 		return l;
 	}
+	// last values sent, by location: a uniform that did not change is not sent again
+	std::vector<std::vector<float>> uc;
+	bool same(GLint l, const void* v, size_t bytes)
+	{
+		if (l < 0) return true;
+		if ((size_t)l >= uc.size()) uc.resize((size_t)l + 1);
+		auto& c = uc[(size_t)l];
+		size_t n = (bytes + 3) / 4;
+		if (c.size() == n && memcmp(c.data(), v, bytes) == 0) return true;
+		c.assign((const float*)v, (const float*)v + n);
+		return false;
+	}
+	void u4f(GLint l, float a, float b, float c_, float d) { float v[4] = {a, b, c_, d}; if (!same(l, v, 16)) glUniform4f(l, a, b, c_, d); }
+	void u1f(GLint l, float a) { if (!same(l, &a, 4)) glUniform1f(l, a); }
+	void u1i(GLint l, int a) { if (!same(l, &a, 4)) glUniform1i(l, a); }
+	void u4fv(GLint l, int n, const float* v) { if (!same(l, v, (size_t)n * 16)) glUniform4fv(l, n, v); }
+	void um4(GLint l, int n, const float* v) { if (!same(l, v, (size_t)n * 64)) glUniformMatrix4fv(l, n, GL_FALSE, v); }
 };
+
+// ---- GL state shadow: the calls a draw makes are skipped when the value is already set. Anything that
+// changes GL state outside draw() (clears, presenting, uploads) calls glShadowReset().
+namespace sh
+{
+int caps[8];   // DEPTH_TEST BLEND CULL_FACE STENCIL_TEST POLYGON_OFFSET_FILL: -1 unknown
+GLenum depthFunc, bs, bd, beq, cullFace; int depthMask, colorMask;
+GLint vp[4]; float dr[2], po[2];
+GLenum sFunc, sFail, sZFail, sPass; GLint sRef; GLuint sMask, sWMask;
+GLuint program, vaoB, arrayBuf, elemBuf, activeTex, tex[8], texTarget[8], samp[8];
+uint32_t attrOn;   // enabled attribute arrays
+struct Ptr { GLuint buf; uintptr_t off; GLsizei stride; int type; } ptr[16];
+float defCol[2][4];
+void reset()
+{
+	for (int& c : caps) c = -1;
+	depthFunc = bs = bd = beq = cullFace = 0xffffffffu; depthMask = colorMask = -1;
+	vp[0] = vp[1] = vp[2] = vp[3] = -1; dr[0] = dr[1] = po[0] = po[1] = -1e30f;
+	sFunc = sFail = sZFail = sPass = 0xffffffffu; sRef = -1; sMask = sWMask = 0xffffffffu;
+	program = vaoB = arrayBuf = elemBuf = activeTex = 0xffffffffu;
+	for (int i = 0; i < 8; i++) tex[i] = texTarget[i] = samp[i] = 0xffffffffu;
+	attrOn = 0xffffffffu;
+	for (auto& p : ptr) p = {0xffffffffu, 0, -1, -1};
+	defCol[0][0] = defCol[1][0] = -1;
+}
+void cap(int i, GLenum c, bool on) { if (caps[i] != (int)on) { caps[i] = on; if (on) glEnable(c); else glDisable(c); } }
+void bindArray(GLuint b) { if (arrayBuf != b) { arrayBuf = b; glBindBuffer(GL_ARRAY_BUFFER, b); } }
+void bindElem(GLuint b) { if (elemBuf != b) { elemBuf = b; glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b); } }
+void useProgram(GLuint p) { if (program != p) { program = p; glUseProgram(p); } }
+void bindTex(int unit, GLenum target, GLuint id)
+{
+	if (tex[unit] == id && texTarget[unit] == target) return;
+	if (activeTex != (GLuint)unit) { activeTex = (GLuint)unit; glActiveTexture(GL_TEXTURE0 + unit); }
+	glBindTexture(target, id);
+	tex[unit] = id; texTarget[unit] = target;
+}
+void sampler(int unit, GLuint s) { if (samp[unit] != s) { samp[unit] = s; glBindSampler((GLuint)unit, s); } }
+}
+void glShadowReset() { sh::reset(); }
+// a texture bound for an upload changes the binding of the active unit
+void glShadowTexTouched() { if (sh::activeTex < 8) sh::tex[sh::activeTex] = 0xffffffffu; else for (auto& t : sh::tex) t = 0xffffffffu; }
 std::unordered_map<std::string, Prog*> progs;
 std::unordered_map<std::string, GLuint> vsCache, fsCache;
 
@@ -727,9 +790,10 @@ static uint64_t stateHash(const Layout& L, Shader* vsh, Shader* psh)
 }
 
 Prog* programForSlow(const Layout& L, Shader* vsh, Shader* psh);
+std::unordered_map<uint64_t, Prog*> progMemo;
 Prog* programFor(const Layout& L, Shader* vsh, Shader* psh)
 {
-	static std::unordered_map<uint64_t, Prog*> memo;
+	auto& memo = progMemo;
 	uint64_t h = stateHash(L, vsh, psh);
 	auto it = memo.find(h);
 	if (it != memo.end()) return it->second;
@@ -830,33 +894,33 @@ void setUniforms(Prog* p, const Layout& L, int tw, int th)
 	float vpw = (float)std::max<uint32_t>(1, vp[2]), vph = (float)std::max<uint32_t>(1, vp[3]);
 	float minZ = f32(vp[4]), maxZ = f32(vp[5]);
 	(void)tw; (void)th;
-	if ((l = p->loc("u_pix")) >= 0) glUniform4f(l, 1.f / vpw, 1.f / vph, 0, 0);
-	if ((l = p->loc("u_vp")) >= 0) glUniform4f(l, (float)vp[0], (float)vp[1], 2.f / vpw, 2.f / vph);
-	if ((l = p->loc("u_zr")) >= 0) glUniform4f(l, minZ, maxZ > minZ ? 1.f / (maxZ - minZ) : 1.f, 0, 0);
-	if ((l = p->loc("u_world")) >= 0) glUniformMatrix4fv(l, 4, GL_FALSE, &st.transform[10][0]);
-	if ((l = p->loc("u_view")) >= 0) glUniformMatrix4fv(l, 1, GL_FALSE, st.transform[0]);
-	if ((l = p->loc("u_proj")) >= 0) glUniformMatrix4fv(l, 1, GL_FALSE, st.transform[1]);
-	if ((l = p->loc("u_texm")) >= 0) glUniformMatrix4fv(l, 8, GL_FALSE, &st.transform[2][0]);
-	if ((l = p->loc("c")) >= 0) glUniform4fv(l, 96, st.vsConst);
-	if ((l = p->loc("pc")) >= 0) glUniform4fv(l, 8, st.psConst);
+	p->u4f(p->loc("u_pix"), 1.f / vpw, 1.f / vph, 0, 0);
+	p->u4f(p->loc("u_vp"), (float)vp[0], (float)vp[1], 2.f / vpw, 2.f / vph);
+	p->u4f(p->loc("u_zr"), minZ, maxZ > minZ ? 1.f / (maxZ - minZ) : 1.f, 0, 0);
+	p->um4(p->loc("u_world"), 4, &st.transform[10][0]);
+	p->um4(p->loc("u_view"), 1, st.transform[0]);
+	p->um4(p->loc("u_proj"), 1, st.transform[1]);
+	p->um4(p->loc("u_texm"), 8, &st.transform[2][0]);
+	p->u4fv(p->loc("c"), 96, st.vsConst);
+	p->u4fv(p->loc("pc"), 8, st.psConst);
 	float fs = f32(rs(RS_FOGSTART)), fe = f32(rs(RS_FOGEND)), fd = f32(rs(RS_FOGDENSITY));
 	float inv = fe != fs ? 1.f / (fe - fs) : 0.f;
-	if ((l = p->loc("u_fogv")) >= 0) glUniform4f(l, fs, fe, fd, inv);
-	if ((l = p->loc("u_fogp")) >= 0) glUniform4f(l, fs, fe, fd, inv);
+	p->u4f(p->loc("u_fogv"), fs, fe, fd, inv);
+	p->u4f(p->loc("u_fogp"), fs, fe, fd, inv);
 	float c[4];
 	colorOf(rs(RS_FOGCOLOR), c);
-	if ((l = p->loc("u_fogcolor")) >= 0) glUniform4fv(l, 1, c);
+	p->u4fv(p->loc("u_fogcolor"), 1, c);
 	colorOf(rs(RS_TEXTUREFACTOR), c);
-	if ((l = p->loc("u_tf")) >= 0) glUniform4fv(l, 1, c);
-	if ((l = p->loc("u_alpharef")) >= 0) glUniform1f(l, (float)(rs(RS_ALPHAREF) & 255));
+	p->u4fv(p->loc("u_tf"), 1, c);
+	p->u1f(p->loc("u_alpharef"), (float)(rs(RS_ALPHAREF) & 255));
 	if ((l = p->loc("u_mat")) >= 0)
 	{
 		float m[16];
 		memcpy(m, st.material, 64);
-		glUniform4fv(l, 4, m);
-		glUniform1f(p->loc("u_power"), f32(st.material[16]));
+		p->u4fv(l, 4, m);
+		p->u1f(p->loc("u_power"), f32(st.material[16]));
 		colorOf(rs(RS_AMBIENT), c);
-		glUniform4fv(p->loc("u_ambient"), 1, c);
+		p->u4fv(p->loc("u_ambient"), 1, c);
 		float ld[8][4] = {}, ls[8][4] = {}, la[8][4] = {}, lp[8][4] = {}, ldir[8][4] = {}, latt[8][4] = {}, lspot[8][4] = {};
 		const float* V = st.transform[0];
 		int n = 0;
@@ -878,16 +942,16 @@ void setUniforms(Prog* p, const Layout& L, int tw, int th)
 			lspot[n][0] = std::cos(d[24] * 0.5f); lspot[n][1] = std::cos(d[25] * 0.5f);
 			n++;
 		}
-		glUniform4fv(p->loc("u_ld"), 8, &ld[0][0]); glUniform4fv(p->loc("u_ls"), 8, &ls[0][0]); glUniform4fv(p->loc("u_la"), 8, &la[0][0]);
-		glUniform4fv(p->loc("u_lp"), 8, &lp[0][0]); glUniform4fv(p->loc("u_ldir"), 8, &ldir[0][0]); glUniform4fv(p->loc("u_latt"), 8, &latt[0][0]);
-		glUniform4fv(p->loc("u_lspot"), 8, &lspot[0][0]);
+		p->u4fv(p->loc("u_ld"), 8, &ld[0][0]); p->u4fv(p->loc("u_ls"), 8, &ls[0][0]); p->u4fv(p->loc("u_la"), 8, &la[0][0]);
+		p->u4fv(p->loc("u_lp"), 8, &lp[0][0]); p->u4fv(p->loc("u_ldir"), 8, &ldir[0][0]); p->u4fv(p->loc("u_latt"), 8, &latt[0][0]);
+		p->u4fv(p->loc("u_lspot"), 8, &lspot[0][0]);
 	}
 	// bump environment matrices (texbem)
 	for (int i = 0; i < 4; i++)
 	{
 		static const char* const bem[4] = {"bem0", "bem1", "bem2", "bem3"}, *const beml[4] = {"beml0", "beml1", "beml2", "beml3"};
-		if ((l = p->loc(bem[i])) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVMAT00]), f32(st.tss[i][TSS_BUMPENVMAT00 + 2]), f32(st.tss[i][TSS_BUMPENVMAT00 + 1]), f32(st.tss[i][TSS_BUMPENVMAT00 + 3]));
-		if ((l = p->loc(beml[i])) >= 0) glUniform4f(l, f32(st.tss[i][TSS_BUMPENVLSCALE]), f32(st.tss[i][TSS_BUMPENVLOFFSET]), 0, 0);
+		if ((l = p->loc(bem[i])) >= 0) p->u4f(l, f32(st.tss[i][TSS_BUMPENVMAT00]), f32(st.tss[i][TSS_BUMPENVMAT00 + 2]), f32(st.tss[i][TSS_BUMPENVMAT00 + 1]), f32(st.tss[i][TSS_BUMPENVMAT00 + 3]));
+		if ((l = p->loc(beml[i])) >= 0) p->u4f(l, f32(st.tss[i][TSS_BUMPENVLSCALE]), f32(st.tss[i][TSS_BUMPENVLOFFSET]), 0, 0);
 	}
 	(void)L;
 }
@@ -916,42 +980,52 @@ GLenum stencilOp(uint32_t o)
 void applyRenderState(int tw, int th)
 {
 	const uint32_t* vp = st.viewport;
-	glViewport((GLint)vp[0], (GLint)vp[1], (GLsizei)std::max<uint32_t>(1, vp[2]), (GLsizei)std::max<uint32_t>(1, vp[3]));
-	glDepthRangef(std::min(1.f, std::max(0.f, f32(vp[4]))), std::min(1.f, std::max(0.f, f32(vp[5]))));
+	GLint v[4] = {(GLint)vp[0], (GLint)vp[1], (GLint)std::max<uint32_t>(1, vp[2]), (GLint)std::max<uint32_t>(1, vp[3])};
+	if (memcmp(v, sh::vp, sizeof v)) { memcpy(sh::vp, v, sizeof v); glViewport(v[0], v[1], v[2], v[3]); }
+	float dn = std::min(1.f, std::max(0.f, f32(vp[4]))), df = std::min(1.f, std::max(0.f, f32(vp[5])));
+	if (dn != sh::dr[0] || df != sh::dr[1]) { sh::dr[0] = dn; sh::dr[1] = df; glDepthRangef(dn, df); }
 	(void)tw; (void)th;
 	bool depthOn = rs(RS_ZENABLE) != 0 && st.depth;
-	if (depthOn) { glEnable(GL_DEPTH_TEST); glDepthFunc(cmpFunc(rs(RS_ZFUNC))); } else glDisable(GL_DEPTH_TEST);
-	glDepthMask(depthOn && rs(RS_ZWRITEENABLE) ? GL_TRUE : GL_FALSE);
-	if (rs(RS_ALPHABLENDENABLE))
+	sh::cap(0, GL_DEPTH_TEST, depthOn);
+	if (depthOn) { GLenum f = cmpFunc(rs(RS_ZFUNC)); if (f != sh::depthFunc) { sh::depthFunc = f; glDepthFunc(f); } }
+	int dm = depthOn && rs(RS_ZWRITEENABLE) ? 1 : 0;
+	if (dm != sh::depthMask) { sh::depthMask = dm; glDepthMask(dm ? GL_TRUE : GL_FALSE); }
+	bool blend = rs(RS_ALPHABLENDENABLE) != 0;
+	sh::cap(1, GL_BLEND, blend);
+	if (blend)
 	{
-		glEnable(GL_BLEND);
 		uint32_t sb = rs(RS_SRCBLEND), db = rs(RS_DESTBLEND);
 		GLenum s = blendFactor(sb), d = blendFactor(db);
 		if (sb == 12) { s = GL_SRC_ALPHA; d = GL_ONE_MINUS_SRC_ALPHA; }        // BOTHSRCALPHA
 		else if (sb == 13) { s = GL_ONE_MINUS_SRC_ALPHA; d = GL_SRC_ALPHA; }   // BOTHINVSRCALPHA
-		glBlendFunc(s, d);
+		if (s != sh::bs || d != sh::bd) { sh::bs = s; sh::bd = d; glBlendFunc(s, d); }
 		static const GLenum ops[] = {GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
 		uint32_t o = rs(RS_BLENDOP);
-		glBlendEquation(o <= 5 ? ops[o] : GL_FUNC_ADD);
+		GLenum eq = o <= 5 ? ops[o] : GL_FUNC_ADD;
+		if (eq != sh::beq) { sh::beq = eq; glBlendEquation(eq); }
 	}
-	else glDisable(GL_BLEND);
 	uint32_t cull = rs(RS_CULLMODE);
 	// drawn upside down, the GL window mirrors D3D's screen: D3D's counter-clockwise triangles are GL's clockwise
-	// (back faces with the default front face)
-	if (cull == 1) glDisable(GL_CULL_FACE);
-	else { glEnable(GL_CULL_FACE); glFrontFace(GL_CCW); glCullFace(cull == 3 ? GL_BACK : GL_FRONT); }
-	if (rs(RS_STENCILENABLE) && st.depth)
+	// (back faces with the default front face, GL_CCW, which is never changed)
+	sh::cap(2, GL_CULL_FACE, cull != 1);
+	if (cull != 1) { GLenum cf = cull == 3 ? GL_BACK : GL_FRONT; if (cf != sh::cullFace) { sh::cullFace = cf; glCullFace(cf); } }
+	bool sten = rs(RS_STENCILENABLE) && st.depth;
+	sh::cap(3, GL_STENCIL_TEST, sten);
+	if (sten)
 	{
-		glEnable(GL_STENCIL_TEST);
-		glStencilFunc(cmpFunc(rs(RS_STENCILFUNC)), (GLint)rs(RS_STENCILREF), rs(RS_STENCILMASK));
-		glStencilOp(stencilOp(rs(RS_STENCILFAIL)), stencilOp(rs(RS_STENCILZFAIL)), stencilOp(rs(RS_STENCILPASS)));
-		glStencilMask(rs(RS_STENCILWRITEMASK));
+		GLenum f = cmpFunc(rs(RS_STENCILFUNC));
+		GLint ref = (GLint)rs(RS_STENCILREF);
+		GLuint m = rs(RS_STENCILMASK), wm = rs(RS_STENCILWRITEMASK);
+		GLenum a = stencilOp(rs(RS_STENCILFAIL)), b = stencilOp(rs(RS_STENCILZFAIL)), c = stencilOp(rs(RS_STENCILPASS));
+		if (f != sh::sFunc || ref != sh::sRef || m != sh::sMask) { sh::sFunc = f; sh::sRef = ref; sh::sMask = m; glStencilFunc(f, ref, m); }
+		if (a != sh::sFail || b != sh::sZFail || c != sh::sPass) { sh::sFail = a; sh::sZFail = b; sh::sPass = c; glStencilOp(a, b, c); }
+		if (wm != sh::sWMask) { sh::sWMask = wm; glStencilMask(wm); }
 	}
-	else glDisable(GL_STENCIL_TEST);
-	uint32_t cw = rs(RS_COLORWRITEENABLE);
-	glColorMask(cw & 1, (cw >> 1) & 1, (cw >> 2) & 1, (cw >> 3) & 1);
+	int cw = (int)(rs(RS_COLORWRITEENABLE) & 15);
+	if (cw != sh::colorMask) { sh::colorMask = cw; glColorMask(cw & 1, (cw >> 1) & 1, (cw >> 2) & 1, (cw >> 3) & 1); }
 	int zb = (int)rs(RS_ZBIAS);
-	if (zb) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-0.5f * zb, -2.0f * zb); } else glDisable(GL_POLYGON_OFFSET_FILL);
+	sh::cap(4, GL_POLYGON_OFFSET_FILL, zb != 0);
+	if (zb && (sh::po[0] != -0.5f * zb || sh::po[1] != -2.0f * zb)) { sh::po[0] = -0.5f * zb; sh::po[1] = -2.0f * zb; glPolygonOffset(sh::po[0], sh::po[1]); }
 }
 
 GLenum glPrim(uint32_t p)
@@ -968,7 +1042,7 @@ struct Ring
 	GLuint id = 0; GLenum target = 0; size_t size = 0, pos = 0;
 	size_t put(const void* src, size_t n)
 	{
-		glBindBuffer(target, id);
+		if (target == GL_ARRAY_BUFFER) sh::bindArray(id); else sh::bindElem(id);
 		pos = (pos + 15) & ~(size_t)15;
 		if (pos + n > size)
 		{
@@ -989,11 +1063,16 @@ typedef void (*PFN_DrawElementsBaseVertex)(GLenum, GLsizei, GLenum, const void*,
 PFN_DrawElementsBaseVertex pDrawElementsBaseVertex = nullptr;   // GLES 3.2 (looked up: not in every gl3.h)
 uint64_t upDyn = 0, upStatic = 0, upStaticCount = 0, upIdx = 0;
 
+uint32_t attrWanted = 0;   // attribute arrays this draw uses
 void attrib(const Elem& e, GLsizei stride, uintptr_t base)
 {
 	GLuint loc = (GLuint)e.reg;
-	glEnableVertexAttribArray(loc);
+	attrWanted |= 1u << loc;
 	const void* p = (const void*)(base + (uintptr_t)e.offset);
+	sh::Ptr want{sh::arrayBuf, (uintptr_t)p, stride, (int)e.type};
+	sh::Ptr& have = sh::ptr[loc];
+	if (have.buf == want.buf && have.off == want.off && have.stride == want.stride && have.type == want.type) return;
+	have = want;
 	switch (e.type)
 	{
 	case F1: glVertexAttribPointer(loc, 1, GL_FLOAT, GL_FALSE, stride, p); break;
@@ -1028,6 +1107,7 @@ void init()
 	log("gles: renderer ready (S3TC %s [s3tc %d, dxt1 %d], GLES 3.2 %s)", s3tc ? "on the GPU" : "decoded on the CPU",
 		glctx::hasExt("GL_EXT_texture_compression_s3tc"), glctx::hasExt("GL_EXT_texture_compression_dxt1"), gles32 ? "yes" : "no");
 	if (st.backW) resize(st.backW, st.backH);
+	glShadowReset();
 }
 
 void resize(uint32_t w, uint32_t h)
@@ -1053,6 +1133,7 @@ void resize(uint32_t w, uint32_t h)
 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mainDepth);
 	GLenum s = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 	log("gles: back buffer %dx%d%s", mainW, mainH, s == GL_FRAMEBUFFER_COMPLETE ? "" : " (incomplete!)");
+	glShadowReset();
 }
 
 void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
@@ -1081,6 +1162,7 @@ void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float
 			glClear(mask);
 		}
 	glDisable(GL_SCISSOR_TEST);
+	sh::reset();
 }
 
 void draw(const DrawCall& d)
@@ -1107,7 +1189,7 @@ void draw(const DrawCall& d)
 
 	Prog* p = programFor(L, vsh, psh);
 	if (!p->id) { drawErrors++; return; }
-	glUseProgram(p->id);
+	sh::useProgram(p->id);
 	setUniforms(p, L, tw, th);
 
 	// textures
@@ -1117,19 +1199,16 @@ void draw(const DrawCall& d)
 		if (!k) continue;
 		GTex* g = texOf(st.tex[i]);
 		if (!g) continue;
-		glActiveTexture(GL_TEXTURE0 + i);
-		glBindTexture(g->target, g->id);
-		glBindSampler((GLuint)i, samplerFor(i, g));
+		sh::bindTex(i, g->target, g->id);
+		sh::sampler(i, samplerFor(i, g));
 		static const char* const sn[8] = {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"};   // loc() keys by address
-		GLint l = p->loc(sn[i]);
-		if (l >= 0) glUniform1i(l, i);
+		p->u1i(p->loc(sn[i]), i);
 	}
 
 	// vertices
-	glBindVertexArray(vao);
-	for (GLuint a = 0; a < 16; a++) glDisableVertexAttribArray(a);
-	glVertexAttrib4f(5, 1, 1, 1, 1);   // D3D defaults: white diffuse, black specular
-	glVertexAttrib4f(6, 0, 0, 0, 0);
+	if (sh::vaoB != vao) { sh::vaoB = vao; glBindVertexArray(vao); }
+	if (sh::defCol[0][0] != 1) { glVertexAttrib4f(5, 1, 1, 1, 1); glVertexAttrib4f(6, 0, 0, 0, 0); sh::defCol[0][0] = 1; }   // D3D defaults: white diffuse, black specular
+	attrWanted = 0;
 	uint32_t nv = primVertices(d.prim, d.count);
 	bool up = d.upVerts != 0;
 	uint32_t first = 0, vcount = 0;   // vertex range the draw reads
@@ -1178,7 +1257,7 @@ void draw(const DrawCall& d)
 		{
 			GBuf* g = (GBuf*)vb->backend;
 			if (!g) { g = new GBuf; vb->backend = g; glGenBuffers(1, &g->id); }
-			glBindBuffer(GL_ARRAY_BUFFER, g->id);
+			sh::bindArray(g->id);
 			if (g->version != vb->version)
 			{
 				glBufferData(GL_ARRAY_BUFFER, vb->size, guest::host(vb->data), GL_STATIC_DRAW);
@@ -1188,6 +1267,16 @@ void draw(const DrawCall& d)
 			uintptr_t base = d.indexed ? (uintptr_t)st.baseVertex * stride : 0;
 			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, base);
 		}
+	}
+	if (attrWanted != sh::attrOn)
+	{
+		uint32_t was = sh::attrOn == 0xffffffffu ? 0xffffu : sh::attrOn;
+		for (GLuint a = 0; a < 16; a++)
+		{
+			bool w = (attrWanted >> a) & 1, h = (was >> a) & 1;
+			if (sh::attrOn == 0xffffffffu || w != h) { if (w) glEnableVertexAttribArray(a); else glDisableVertexAttribArray(a); }
+		}
+		sh::attrOn = attrWanted;
 	}
 	GLenum prim = glPrim(d.prim);
 	if (!d.indexed) { glDrawArrays(prim, drawFirst, (GLsizei)nv); return; }
@@ -1221,7 +1310,7 @@ void draw(const DrawCall& d)
 	{
 		GBuf* g = (GBuf*)ib->backend;
 		if (!g) { g = new GBuf; ib->backend = g; glGenBuffers(1, &g->id); }
-		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g->id);
+		sh::bindElem(g->id);
 		if (g->version != ib->version)
 		{
 			glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, guest::host(ib->data), GL_STATIC_DRAW);
@@ -1252,6 +1341,7 @@ void present()
 	static auto last = std::chrono::steady_clock::now();
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
 	bool shown = glctx::present(mainColor, mainW, mainH);
+	sh::reset();   // the blit used its own program, buffers and state
 	GLenum e = glGetError();
 	static int errs = 0;
 	if (e != GL_NO_ERROR && errs++ < 20) log("gles: GL error 0x%x in the frame", e);
@@ -1270,6 +1360,7 @@ bool paced() { return ready; }
 void destroy(Obj* o)
 {
 	if (!o->backend) return;
+	sh::reset();
 	if (o->kind == VB || o->kind == IB) { GBuf* g = (GBuf*)o->backend; glDeleteBuffers(1, &g->id); delete g; }
 	else if (o->kind == Surface && (o->usage & 2)) { GDepth* g = (GDepth*)o->backend; glDeleteRenderbuffers(1, &g->rb); delete g; }
 	else
@@ -1284,6 +1375,8 @@ void destroy(Obj* o)
 }
 void destroyShader(Shader* s)
 {
+	progMemo.clear();   // it may point at the programs deleted here
+	sh::reset();
 	for (auto it = progs.begin(); it != progs.end();)
 	{
 		if (it->first.find(std::to_string((uintptr_t)s)) != std::string::npos) { if (it->second->id) glDeleteProgram(it->second->id); delete it->second; it = progs.erase(it); }
