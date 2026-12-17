@@ -60,7 +60,7 @@ jobs:
         run: |
           g++ -O2 -std=c++17 -Icapstone/include tools/lift.cpp tools/lift_pe.cpp capstone/b/libcapstone.a -o lift_pe
           mkdir -p lifted
-          ./lift_pe an/funcs.txt --emit-dir lifted 64 $(awk '{print "pl/"$1}' pl/layout.txt) | tee lift-stats.txt
+          ./lift_pe an/funcs.txt --emit-dir lifted 64 --hooks tools/hooks.txt $(awk '{print "pl/"$1}' pl/layout.txt) | tee lift-stats.txt
           cp pl/layout.inc lifted/   # module addresses for the runtime's loader
           python3 tools/host_imports.py pl an runtime > host-imports.txt
           head -1 host-imports.txt

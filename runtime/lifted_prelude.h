@@ -23,7 +23,9 @@
 
 void mp2_hook_after(CPU* c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t ecx);
 void mp2_native(CPU* c, int which);   // MSVCR71 functions done natively (lift.cpp: natives)
-bool mp2_gate(CPU* c, uint32_t fn);   // MP2_GATES: true = skip this call
+bool mp2_gate(CPU* c, uint32_t fn);
+void mp2_wrap(CPU* c, int id, LiftedFn real);   // tools/hooks.txt "wrap": runs the function (runtime/widescreen.cpp)
+void mp2_mid(CPU* c, int id);                   // tools/hooks.txt "mid": before the hooked instruction   // MP2_GATES: true = skip this call
 
 // ---- MMX (mm registers live in CPU::mm; the x87 aliasing is not modelled, EMMS is a no-op)
 union MMU { uint64_t q; uint8_t b[8]; int8_t sb[8]; uint16_t w[4]; int16_t sw[4]; uint32_t d[2]; int32_t sd[2]; };

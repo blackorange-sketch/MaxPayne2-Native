@@ -414,6 +414,11 @@ const std::set<uint32_t>& hookSet()
 	return h;
 }
 
+// ---- runtime hooks (tools/hooks.txt): wrapped functions and hooked instructions are never inlined
+static const std::map<uint32_t, int>* gWraps = nullptr;
+static const std::map<uint32_t, int>* gMids = nullptr;
+static bool isWrapped(uint32_t t) { return gWraps && gWraps->count(t); }
+
 // ---- tiny leaf functions, inlined at direct call sites ----------------------------------------------------
 // A straight-line function of at most kInlineMax instructions ending in ret (no branches, calls or flag inputs)
 // is emitted in place of the call: the call itself (saving all registers to the CPU struct and loading them
@@ -425,7 +430,7 @@ const Leaf* leafBody(uint32_t t)
 	static std::map<uint32_t, std::unique_ptr<Leaf>> cache;
 	if (auto it = cache.find(t); it != cache.end()) return it->second.get();
 	std::unique_ptr<Leaf> lf;
-	if (gReader && !hookSet().count(t) && !nativeOf(t) && !getenv("MP2_NO_INLINE"))
+	if (gReader && !hookSet().count(t) && !nativeOf(t) && !isWrapped(t) && !getenv("MP2_NO_INLINE"))
 	{
 		auto cand = std::make_unique<Leaf>();
 		cs_insn* insn = cs_malloc(cs);
@@ -450,6 +455,7 @@ const Leaf* leafBody(uint32_t t)
 				|| in.id == X86_INS_LOOPNE || in.id == X86_INS_JECXZ || in.id == X86_INS_JCXZ || in.id == X86_INS_INT3 || in.id == X86_INS_UD2
 				|| in.id == X86_INS_HLT || in.id == X86_INS_INT;
 			if (branch || (in.rd & ~written)) break;   // flags read before written would come from the caller
+			if (gMids && gMids->count(pc)) break;      // a hooked instruction stays in its function
 			written |= in.wr;
 			cand->body.push_back(in);
 			pc = in.next;
@@ -517,7 +523,7 @@ struct Gen
 	std::string directCall(uint32_t ret, uint32_t target, uint8_t liveAfter)
 	{
 		uint8_t sv = 0xff, ld = 0xff;
-		if (sums) if (auto it = sums->find(target); it != sums->end())
+		if (sums && !isWrapped(target)) if (auto it = sums->find(target); it != sums->end())
 		{
 			ld = (uint8_t)((it->second.W & liveAfter) | 0x10);
 			sv = (uint8_t)(it->second.R | ld);
@@ -1853,6 +1859,7 @@ void transfer(const RFunc& f, uint32_t k, AState& s, Marks* mk, uint8_t& exitMod
 
 RegSums analyzeRegs(Reader& r, const Options& opt)
 {
+	gWraps = opt.wraps; gMids = opt.mids;
 	const std::set<uint32_t>& funcs = *opt.funcEntries;
 	const std::set<uint32_t>& hooks = hookSet();
 	std::map<uint32_t, RFunc> fn;
@@ -1892,7 +1899,7 @@ RegSums analyzeRegs(Reader& r, const Options& opt)
 				{
 					uint32_t t = (uint32_t)x.operands[0].imm;
 					if (t == i.next) { nd.kind = RK_NORM; nd.id = X86_INS_PUSH; nd.r0 = -1; }   // get-PC: a push
-					else if (opt.setjmpThunks.count(t) || !funcs.count(t)) nd.kind = RK_FULLCALL;
+					else if (opt.setjmpThunks.count(t) || !funcs.count(t) || (opt.wraps && opt.wraps->count(t))) nd.kind = RK_FULLCALL;
 					else { nd.kind = RK_CALL; nd.tgt = t; }
 				}
 				else
@@ -2324,6 +2331,7 @@ static bool fpuStaticRewrite(uint32_t entry, const std::map<uint32_t, Ins>& code
 
 Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 {
+	gWraps = opt.wraps; gMids = opt.mids;
 	std::map<uint32_t, Ins> code;
 	decodeFn(r, entry, opt, code);
 	// catch continuations: part of this function even when only the runtime jumps there
@@ -2365,7 +2373,7 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 				{
 					uint32_t t = x.op_count == 1 && x.operands[0].type == X86_OP_IMM ? (uint32_t)x.operands[0].imm : 0;
 					if (t && t == i.next) {}
-					else if (t && opt.funcEntries && opt.funcEntries->count(t) && !opt.setjmpThunks.count(t))
+					else if (t && opt.funcEntries && opt.funcEntries->count(t) && !opt.setjmpThunks.count(t) && !(opt.wraps && opt.wraps->count(t)))
 					{
 						RegSum g = sumOf(t);
 						uint8_t L = regsOf(out);
@@ -2453,6 +2461,8 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 	for (auto& [va, i] : code)
 	{
 		if (labels.count(va)) body += fmt("L_%08x:;\n", va);
+		if (opt.mids) if (auto m = opt.mids->find(va); m != opt.mids->end())
+			body += fmt("\t{ SAVE(); mp2_mid(c, %d); LOAD(); }   /* hook */\n", m->second);
 		body += fmt("\t/* %08x %s %s */\n", va, i.mn.c_str(), i.ops.c_str());
 		body += texts[va];
 	}
@@ -2483,7 +2493,10 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 	auto gate = gates.find(entry);
 	bool gated = gate != gates.end();
 	bool hooked = hooks.count(entry) != 0 && !gated;
-	std::string head = fmt("void f_%08x%s(CPU* c)\n{\n", entry, (hooked || gated) ? "_real" : "");
+	int wrapId = 0;
+	if (opt.wraps) if (auto w = opt.wraps->find(entry); w != opt.wraps->end()) wrapId = w->second;
+	if (wrapId) hooked = gated = false;
+	std::string head = fmt("void f_%08x%s(CPU* c)\n{\n", entry, (hooked || gated || wrapId) ? "_real" : "");
 	head += "\tuint32_t eax = c->r[0], ecx = c->r[1], edx = c->r[2], ebx = c->r[3], esp = c->r[4], ebp = c->r[5], esi = c->r[6], edi = c->r[7];\n";
 	head += "\tuint8_t cf = 0, pf = 0, af = 0, zf = 0, sf = 0, of = 0, df = (uint8_t)c->df;\n";
 	head += fmt("\tTRACE_FN(0x%08xu);\n", entry);
@@ -2527,6 +2540,7 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 		rep("df = (uint8_t)c->df;", "df = (uint8_t)c->df; XLOAD();");
 	}
 	res.code = head + body + "}\n";
+	if (wrapId) res.code += fmt("void f_%08x(CPU* c) { mp2_wrap(c, %d, f_%08x_real); }\n", entry, wrapId, entry);
 	if (hooked)
 		res.code += fmt("void f_%08x(CPU* c)\n{\n\tuint32_t a0 = G32(c->r[4] + 4), a1 = G32(c->r[4] + 8), a2 = G32(c->r[4] + 12), ecx0 = c->r[1];\n\tf_%08x_real(c);\n\tmp2_hook_after(c, 0x%08xu, a0, a1, a2, ecx0);\n}\n", entry, entry, entry);
 	if (gated)

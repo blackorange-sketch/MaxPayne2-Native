@@ -8,6 +8,7 @@ namespace backend
 void init() {}
 void resize(uint32_t, uint32_t) {}
 void clear(uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t) {}
+void clearBlack(uint32_t, const int32_t*) {}
 void draw(const DrawCall&) {}
 void present() {}
 bool paced() { return false; }

@@ -176,10 +176,12 @@ public class GameActivity extends Activity {
         int scale = getIntent().getIntExtra("scale", 100);
         // the game draws everything as if the screen were 4:3 (and splits its views into viewports on that basis),
         // so "4:3" renders at 4:3 and shows it with bars; "stretched" fills the screen
-        boolean bars = getIntent().getIntExtra("widescreen", 1) == 1;
+        // "widescreen" widens the 3D view to the screen (the runtime's hooks, widescreen.cpp) and keeps 2D at 4:3
+        int ws = getIntent().getIntExtra("widescreen", 1);
+        boolean bars = ws == 1;
         int rw = bars ? h * 4 / 3 : w;
-        if (scale > 0) nativeSettings((rw * scale / 100) & ~7, (h * scale / 100) & ~7, 0);
-        else nativeSettings(bars ? 1440 : 1920, 1080, 0);
+        if (scale > 0) nativeSettings((rw * scale / 100) & ~7, (h * scale / 100) & ~7, ws);
+        else nativeSettings(bars ? 1440 : (ws == 2 ? (1080 * w / h) & ~7 : 1920), 1080, ws);
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(padTick);
         handler.postDelayed(modeTick, 1000);

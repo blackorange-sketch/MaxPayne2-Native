@@ -320,6 +320,19 @@ void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float
 	rec.put(OP_CLEAR); rec.put(count); rec.put(flags); rec.put(color); rec.put(stencil); rec.put(z);
 	if (count) rec.put(guest::host(rects), (size_t)count * 16);
 }
+void clearBlack(uint32_t count, const int32_t* rects)
+{
+	if (!count || !st.renderTarget || !st.renderTarget->isBackBuffer || !st.backW || !st.backH) return;
+	uint32_t vp[6];
+	memcpy(vp, st.viewport, sizeof vp);
+	float z1 = 1.0f;
+	st.viewport[0] = st.viewport[1] = 0; st.viewport[2] = st.backW; st.viewport[3] = st.backH;
+	st.viewport[4] = 0; memcpy(&st.viewport[5], &z1, 4);
+	syncState();
+	rec.put(OP_CLEAR); rec.put(count); rec.put((uint32_t)1); rec.put(0xff000000u); rec.put((uint32_t)0); rec.put(0.0f);
+	rec.put(rects, (size_t)count * 16);
+	memcpy(st.viewport, vp, sizeof vp);
+}
 void draw(const DrawCall& d)
 {
 	if (!d.count) return;

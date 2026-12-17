@@ -2,13 +2,14 @@
 // reports coverage. With --emit-dir writes the C sources: one table for the whole address space, since calls between
 // modules go through IAT slots that the runtime fills with the callee's guest address.
 //
-// usage: lift_pe <functions.txt> [--emit-dir <dir> <files>] <module.pe>...
+// usage: lift_pe <functions.txt> [--emit-dir <dir> <files>] [--hooks <hooks.txt>] <module.pe>...
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <set>
+#include <strings.h>
 
 #include "lift.h"
 
@@ -97,6 +98,52 @@ struct Space : lift::Reader
 		}
 		return 0;
 	}
+	// VA of an export by name, 0 when absent (or forwarded)
+	uint32_t exportByName(PE& tm, const std::string& want)
+	{
+		auto rd32 = [&](uint32_t va) { uint32_t v = 0; read(va, (uint8_t*)&v, 4); return v; };
+		auto str = [&](uint32_t va) { char nm[256] = {}; read(va, (uint8_t*)nm, 255); return std::string(nm); };
+		uint32_t th = tm.rd<uint32_t>(0x3c);
+		uint32_t expRva = tm.rd<uint32_t>(th + 24 + 96), expSize = tm.rd<uint32_t>(th + 24 + 100);
+		if (!expRva) return 0;
+		uint32_t ed = tm.base + expRva;
+		uint32_t nFn = rd32(ed + 20), nNames = rd32(ed + 24);
+		uint32_t aFn = tm.base + rd32(ed + 28), aNames = tm.base + rd32(ed + 32), aOrd = tm.base + rd32(ed + 36);
+		for (uint32_t k = 0; k < nNames; k++)
+			if (str(tm.base + rd32(aNames + 4 * k)) == want)
+			{
+				uint16_t oi = 0; read(aOrd + 2 * k, (uint8_t*)&oi, 2);
+				if (oi >= nFn) return 0;
+				uint32_t r = rd32(aFn + 4 * oi);
+				return r && !(r >= expRva && r < expRva + expSize) ? tm.base + r : 0;
+			}
+		return 0;
+	}
+	// every VA in the module's code where the byte pattern ("8B 4E ? 0F", ? = any byte) matches
+	std::vector<uint32_t> findPattern(PE& m, const std::string& pat)
+	{
+		std::vector<int> want;
+		for (size_t i = 0; i < pat.size();)
+		{
+			if (pat[i] == ' ') { i++; continue; }
+			if (pat[i] == '?') { want.push_back(-1); while (i < pat.size() && pat[i] == '?') i++; continue; }
+			want.push_back((int)strtoul(pat.substr(i, 2).c_str(), nullptr, 16)); i += 2;
+		}
+		std::vector<uint32_t> out;
+		for (auto& x : m.s)
+		{
+			if (!(x.flags & 0x20000000) || want.empty()) continue;
+			const uint8_t* b = &m.f[x.raw];
+			for (uint32_t o = 0; o + want.size() <= x.size; o++)
+			{
+				size_t k = 0;
+				while (k < want.size() && (want[k] < 0 || b[o + k] == want[k])) k++;
+				if (k == want.size()) out.push_back(m.base + x.va + o);
+			}
+		}
+		return out;
+	}
+
 	// Every IAT slot whose import is exported by another module of the layout: slot -> the export's VA (the loader
 	// stores exactly that value, unless the runtime overrides the import; the lifted code checks before using it).
 	std::map<uint32_t, uint32_t> resolveImports()
@@ -154,11 +201,13 @@ struct Space : lift::Reader
 
 int main(int argc, char** argv)
 {
-	if (argc < 3) { fprintf(stderr, "usage: lift_pe <functions.txt> [--emit-dir <dir> <files>] <module.pe>...\n"); return 1; }
+	if (argc < 3) { fprintf(stderr, "usage: lift_pe <functions.txt> [--emit-dir <dir> <files>] [--hooks <hooks.txt>] <module.pe>...\n"); return 1; }
 	int a = 2;
 	const char* dir = nullptr;
 	int nfiles = 0;
 	if (a + 2 < argc && !strcmp(argv[a], "--emit-dir")) { dir = argv[a + 1]; nfiles = atoi(argv[a + 2]); a += 3; }
+	const char* hooksFile = nullptr;
+	if (a + 1 < argc && !strcmp(argv[a], "--hooks")) { hooksFile = argv[a + 1]; a += 2; }
 	Space sp;
 	for (; a < argc; a++)
 	{
@@ -188,6 +237,63 @@ int main(int argc, char** argv)
 			uint8_t b[6];
 			if (sp.read(e, b, 6) && b[0] == 0xff && b[1] == 0x25 && memcmp(b + 2, &opt.setjmpSlot, 4) == 0) opt.setjmpThunks.insert(e);
 		}
+	// runtime hooks (tools/hooks.txt): "<id> <wrap|mid|addr> <module> <export name | "pattern" | 0xVA> [+offset]"
+	std::map<uint32_t, int> wraps, mids;
+	std::vector<std::pair<int, uint32_t>> hookAddrs;
+	if (hooksFile)
+	{
+		FILE* hf = fopen(hooksFile, "r");
+		if (!hf) { perror(hooksFile); return 1; }
+		char line[1024];
+		int bad = 0;
+		while (fgets(line, sizeof line, hf))
+		{
+			std::string l = line;
+			while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ')) l.pop_back();
+			size_t p = l.find_first_not_of(" \t");
+			if (p == std::string::npos || l[p] == '#') continue;
+			std::vector<std::string> tok;
+			while (p < l.size())
+			{
+				if (l[p] == ' ' || l[p] == '\t') { p++; continue; }
+				if (l[p] == '"') { size_t q = l.find('"', p + 1); tok.push_back(l.substr(p, q - p + 1)); p = q + 1; continue; }
+				if (l[p] == '#') break;
+				size_t q = l.find_first_of(" \t", p);
+				if (q == std::string::npos) q = l.size();
+				tok.push_back(l.substr(p, q - p)); p = q;
+			}
+			if (tok.size() < 4) { fprintf(stderr, "hooks: bad line: %s\n", l.c_str()); bad++; continue; }
+			int id = atoi(tok[0].c_str());
+			const std::string& kind = tok[1];
+			PE* m = nullptr;
+			for (auto& o : sp.mods) if (!strcasecmp(o->name.c_str(), tok[2].c_str())) m = o.get();
+			if (!m) { fprintf(stderr, "hooks %d: no module %s\n", id, tok[2].c_str()); bad++; continue; }
+			uint32_t va = 0;
+			const std::string& loc = tok[3];
+			if (loc[0] == '"')
+			{
+				auto v = sp.findPattern(*m, loc.substr(1, loc.size() - 2));
+				if (v.size() != 1) { fprintf(stderr, "hooks %d: pattern matches %zu times in %s\n", id, v.size(), m->name.c_str()); bad++; continue; }
+				va = v[0];
+			}
+			else if (loc.compare(0, 2, "0x") == 0) va = (uint32_t)strtoul(loc.c_str(), nullptr, 16);
+			else va = sp.exportByName(*m, loc);
+			if (!va) { fprintf(stderr, "hooks %d: %s not found in %s\n", id, loc.c_str(), m->name.c_str()); bad++; continue; }
+			if (tok.size() > 4) va += (uint32_t)strtol(tok[4].c_str(), nullptr, 0);
+			if (kind == "wrap")
+			{
+				if (!funcs.count(va)) { fprintf(stderr, "hooks %d: %08x is no function entry\n", id, va); bad++; continue; }
+				wraps[va] = id;
+			}
+			else if (kind == "mid") mids[va] = id;
+			else if (kind != "addr") { fprintf(stderr, "hooks %d: kind %s?\n", id, kind.c_str()); bad++; continue; }
+			hookAddrs.push_back({id, va});
+		}
+		fclose(hf);
+		fprintf(stderr, "hooks: %zu wraps, %zu mids, %zu resolved, %d failed\n", wraps.size(), mids.size(), hookAddrs.size(), bad);
+		opt.wraps = &wraps;
+		opt.mids = &mids;
+	}
 	std::map<uint32_t, uint32_t> iat;
 	if (!getenv("MP2_NO_DIRECT_IMPORTS"))
 	{
@@ -239,6 +345,9 @@ int main(int argc, char** argv)
 			for (size_t k = i; k < chunks.size(); k += nfiles) fputs(chunks[k].c_str(), f);
 			fclose(f);
 		}
+		FILE* hi = fopen((d + "/hooks.inc").c_str(), "w");   // the runtime's id -> guest address table
+		for (auto& [id, va] : hookAddrs) fprintf(hi, "{%d, 0x%08xu},\n", id, va);
+		fclose(hi);
 		FILE* t = fopen((d + "/lifted_table.cpp").c_str(), "w");
 		fprintf(t, "#include \"lifted_decl.h\"\nextern const LiftedEntry lifted_table[] = {\n");
 		for (uint32_t e : order) fprintf(t, "\t{0x%08xu, f_%08x},\n", e, e);   // std::set order: sorted, as the runtime's binary search needs

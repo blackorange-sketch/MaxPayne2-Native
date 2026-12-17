@@ -101,6 +101,13 @@ extern "C" JNIEXPORT void JNICALL Java_org_mp2native_GameActivity_nativeTouch(JN
 	int pw = vw, ph = vh;
 	if ((int64_t)vw * bh > (int64_t)vh * bw) pw = (int)((int64_t)vh * bw / bh); else ph = (int)((int64_t)vw * bh / bw);
 	int gx = (int)((x - (vw - pw) / 2.f) * bw / pw), gy = (int)((y - (vh - ph) / 2.f) * bh / ph);
+	// widescreen: the menus (and their cursor) are drawn in the centered 4:3 area, the game maps the cursor over the
+	// whole back buffer as 640x480: a tap in that area is stretched to it
+	if (rt::config.widescreen == 2 && (int64_t)bw * 3 > (int64_t)bh * 4)
+	{
+		float a = bh * 4.f / 3.f, bar = (bw - a) / 2;
+		gx = (int)((gx - bar) * bw / a);
+	}
 	gx = gx < 0 ? 0 : gx >= bw ? bw - 1 : gx;
 	gy = gy < 0 ? 0 : gy >= bh ? bh - 1 : gy;
 	static int lx = 0, ly = 0;

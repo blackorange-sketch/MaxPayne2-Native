@@ -1,0 +1,76 @@
+# Runtime hooks: functions and instructions of the game the runtime takes part in (runtime/widescreen.cpp).
+# The widescreen support follows the approach of ThirteenAG's Max Payne 2 widescreen fix / Fusion Fix
+# (github.com/ThirteenAG/WidescreenFixesPack): the same places in the game, implemented here independently.
+#
+# <id> <kind> <module> <locator> [+offset]
+#   kind:    wrap  the function at the locator runs through mp2_wrap(c, id, real)
+#            mid   mp2_mid(c, id) runs before the instruction at the locator (registers in c->r, writable)
+#            addr  only resolved: the runtime reads the address from hooks.inc
+#   locator: an exported name, a "byte pattern" (? = any byte; must match once) or 0xVA (prelinked layout)
+# Ids: runtime/widescreen.cpp (enum Hook).
+
+# ---- the camera: tangents of the field of view widened for the screen (e2mfc)
+1  wrap e2mfc.dll ?validate@P_Camera@@QAEXXZ
+2  wrap e2mfc.dll ?prepare@P_Camera@@QAEXXZ
+3  wrap e2mfc.dll ??1P_Camera@@UAE@XZ
+
+# ---- HUD elements anchored to the screen edges (hud.txt blocks), sniper scope fill
+4  wrap e2mfc.dll ?executeAlways@P_Sprite@@UAE_NXZ
+5  wrap e2mfc.dll ?executeAlways@P_Text@@MAE_NXZ
+6  wrap rlmfc.dll ??0R_Script@@QAE@PBD@Z
+7  wrap rlmfc.dll ??1R_Script@@QAE@XZ
+8  wrap rlmfc.dll ?count@R_Script@@QBEIPBD@Z
+9  wrap rlmfc.dll ?lock@R_Script@@QAEXPBDI@Z
+10 wrap e2mfc.dll ??0P_Sprite@@QAE@PAVP_Material@@MMW4ReferencePoint@P_BitmapInterface@@@Z
+11 wrap e2mfc.dll ??1P_Sprite@@UAE@XZ
+12 wrap e2mfc.dll ??0P_Text@@QAE@PAVP_Font@@W4ReferencePoint@0@@Z
+13 wrap e2mfc.dll ??1P_Text@@UAE@XZ
+# P_Sprite::executeAlways after the corners are placed: fades and flashes cover the whole screen
+14 mid  e2mfc.dll "D8 25 ? ? ? ? D9 5C 24 20 D9 44 24 4C D9 E0 DD 1C 24 E8" +10
+
+# ---- quads covering a whole render target keep the original projection
+15 wrap X_HelpersMFC.dll ?render@X_QuadRenderer@@QAEXXZ
+# post-processing warp grid (pain, bullet time)
+16 mid  MaxPayne2.exe "8B 8E 9C 00 00 00 52 68 ? ? ? ? E8" +12
+# dynamic character shadows (their cameras); +25 holds the address of the shadow edge fader pointer
+17 mid  X_GameObjectsMFC.dll "8B 15 ? ? ? ? 8B 0D ? ? ? ? 52 FF 15 ? ? ? ? 32 C9 FF D7 8B 0D ? ? ? ? E8" +12
+18 addr X_GameObjectsMFC.dll "8B 15 ? ? ? ? 8B 0D ? ? ? ? 52 FF 15 ? ? ? ? 32 C9 FF D7 8B 0D ? ? ? ? E8" +25
+
+# ---- level camera: field of view, portals, mirrors
+# X_LevelRuntimeCamera: the call of P_Camera::setFOV (the angle is the argument at [esp])
+19 mid  X_GameObjectsMFC.dll "8B 97 38 05 00 00 52 8B CE FF 15" +9
+# updateVisibility: tan(fov/2) at [esp+14h], the same for the height at [esp+1Ch]
+20 mid  X_GameObjectsMFC.dll "8B 8D 28 05 00 00 D9 05 ? ? ? ? 89 4C 24 18"
+# sub-viewport of a room seen through a portal: [esp+8], [esp+0Ch]
+21 mid  X_GameObjectsMFC.dll "8B 87 9C 05 00 00 8B 4C 24 14 8B 49 5C"
+# mirrors: FOV and viewport ratio pushed at [esp], [esp+4]
+22 mid  X_GameObjectsMFC.dll "68 00 00 40 3F 56 8D 44 24 ? 50 8B CF E8" +6
+23 mid  X_GameObjectsMFC.dll "68 00 00 40 3F 50 8D 4C 24 ? 51 8B CB E8" +6
+# camera overlays (4:3 images over the view): esi = the camera path, its position at +48h
+24 mid  X_GameObjectsMFC.dll "B1 01 88 46 65 E8 ? ? ? ? 5E C2 08 00"
+# X_Crosshair::sm_bCameraPathRunning: the address is at +1
+25 addr X_GameObjectsMFC.dll "A0 ? ? ? ? 84 C0 0F 85" +1
+
+# ---- game mode, cutscene borders
+# MP_GameMode render: esi = the game mode
+26 mid  MaxPayne2.exe "C6 86 48 01 00 00 01 FF 15 ? ? ? ? 8B 8E A0 10 00 00 FF 15"
+# MP_GameMode destructor: esi
+27 mid  MaxPayne2.exe "C7 06 ? ? ? ? C7 46 19 ? ? ? ? C7 86 BE 00 00 00 ? ? ? ? C7 44 24 24 19 00 00 00"
+# the current letterbox height multiplier: MP_HUDMode's render function reads it at the call sites below
+28 wrap MaxPayne2.exe 0x0041ef70
+29 addr MaxPayne2.exe "8B 8E AE 00 00 00 33 DB 89 5C 24 ? E8" +17
+30 addr MaxPayne2.exe "8B 8E AE 00 00 00 E8 ? ? ? ? D8 2D ? ? ? ? 8B 8E 07 02 00 00" +11
+31 addr MaxPayne2.exe "FF 52 0C 8B 8E AE 00 00 00 E8" +14
+32 addr MaxPayne2.exe "8B 8E AE 00 00 00 E8 ? ? ? ? D8 1D ? ? ? ? DF E0 F6 C4 05 0F 8A ? ? ? ? 8B 15" +11
+33 addr MaxPayne2.exe "8B 8E AE 00 00 00 D9 5C 24 10 E8" +15
+# MP_HUDMode updates its fade layer right before drawing it: ecx+0ADh holds the sprite
+34 mid  MaxPayne2.exe "8B 8E F0 02 00 00 D9 1C 24 E8" +9
+
+# ---- mode switch: which mode is active, bars at the end of the frame
+35 mid  X_ModesMFC.dll "8B 46 0D 83 F8 03 75 ? D9 46 11"
+36 mid  X_ModesMFC.dll "8B 4E 09 8B 11 FF 52 10 8B 4E 09 8B 01 FF 50 14"
+# loading screens cover the 4:3 area: bars around it before the frame ends
+37 mid  X_HelpersMFC.dll "E8 ? ? ? ? A1 ? ? ? ? 8B 08 FF 15 ? ? ? ? 8B 0D" +5
+
+# ---- Bink movies: the destination rectangle (P_D3D::DRV_playVideo)
+38 mid  e2_d3d8_driver_mfc.dll "8B 54 24 54 8B 44 24 58 8B 4C 24 24 68 00 00 80 3F"

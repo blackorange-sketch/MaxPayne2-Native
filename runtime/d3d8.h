@@ -123,6 +123,7 @@ namespace backend
 void init();
 void resize(uint32_t w, uint32_t h);
 void clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
+void clearBlack(uint32_t count, const int32_t* rects);   // host rectangles of the back buffer, whatever the viewport
 void draw(const DrawCall& d);
 void present();
 bool paced();                  // present() waits for the display (else d3d8.cpp paces at 60 Hz)

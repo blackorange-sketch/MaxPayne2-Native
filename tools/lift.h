@@ -35,7 +35,9 @@ struct Options
 	uint32_t setjmpSlot = 0;                           // VA of the IAT slot of _setjmp3 (0 = none): calls through it get a longjmp landing pad
 	const std::set<uint32_t>* funcEntries = nullptr;   // known function starts: jumps to them are tail calls
 	const RegSums* regSums = nullptr;
-	const std::map<uint32_t, uint32_t>* importTargets = nullptr;   // IAT slot -> lifted callee: `call [slot]` becomes a guarded direct call                  // register summaries (analyzeRegs): narrower saves around direct calls
+	const std::map<uint32_t, uint32_t>* importTargets = nullptr;
+	const std::map<uint32_t, int>* wraps = nullptr;   // function entry -> hook id: f_X calls mp2_wrap(c, id, f_X_real)
+	const std::map<uint32_t, int>* mids = nullptr;    // instruction -> hook id: mp2_mid(c, id) runs before it   // IAT slot -> lifted callee: `call [slot]` becomes a guarded direct call                  // register summaries (analyzeRegs): narrower saves around direct calls
 };
 
 // Register summaries of all functions in opt.funcEntries (fixpoint over the call graph).

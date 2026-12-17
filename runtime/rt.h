@@ -25,7 +25,7 @@ struct Config
 	std::string logFile;
 	bool lenient = false;                         // unimplemented imports return 0 and are logged (bring-up), else fatal
 	uint32_t renderW = 0, renderH = 0;            // resolution chosen in the launcher (0: the game's own setting)
-	int widescreen = 1;                           // 0 stretched (as the game draws), 1 Hor+ (wider view), 2 Vert- (crop)
+	int widescreen = 1;                           // 0 stretched, 1 4:3 with bars, 2 widescreen (wider 3D view, widescreen.cpp)
 };
 std::string commandLine();    // the game's command line
 extern std::string buildId;   // the app's build (git commit), for the log
