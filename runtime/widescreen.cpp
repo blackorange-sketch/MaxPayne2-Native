@@ -34,6 +34,7 @@ enum Hook
 	CAMERA_OVERLAY = 24, CAMERA_PATH_RUNNING_REF = 25,
 	GAMEMODE_RENDER = 26, GAMEMODE_DTOR = 27, HEIGHT_MULT = 28, HEIGHT_SITE_FIRST = 29, HEIGHT_SITE_LAST = 33,
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
+	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	HOOK_COUNT = 64
 };
 
@@ -317,9 +318,49 @@ std::string className(uint32_t obj)
 }
 }
 
+// printf-style text from a guest format and guest varargs (cdecl: the arguments follow on the stack)
+std::string guestFormat(uint32_t fmt, uint32_t args)
+{
+	std::string out, f = gstr(fmt, 1024);
+	for (size_t i = 0; i < f.size(); i++)
+	{
+		if (f[i] != '%') { out += f[i]; continue; }
+		size_t j = i + 1;
+		while (j < f.size() && strchr("-+ #0123456789.lhI", f[j])) j++;
+		if (j >= f.size()) break;
+		std::string spec = f.substr(i, j - i + 1);
+		char t = f[j], buf[512];
+		buf[0] = 0;
+		switch (t)
+		{
+		case '%': out += '%'; break;
+		case 's': out += gstr(g32(args), 400); args += 4; break;
+		case 'c': out += (char)g32(args); args += 4; break;
+		case 'f': case 'g': case 'e': { double v; memcpy(&v, guest::host(args), 8); args += 8; snprintf(buf, sizeof buf, spec.c_str(), v); out += buf; break; }
+		default: snprintf(buf, sizeof buf, "%u", g32(args)); if (t == 'd' || t == 'i') snprintf(buf, sizeof buf, "%d", (int32_t)g32(args)); else if (t == 'x' || t == 'X') snprintf(buf, sizeof buf, "%x", g32(args)); out += buf; args += 4; break;
+		}
+		i = j;
+	}
+	return out;
+}
+
 // ---- entry points from the lifted code
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
+	if (id == GAME_ERROR)   // R_Exception::setError(this, format, ...)
+	{
+		static int n = 0;
+		if (n < 200) { n++; rt::log("[game error] %s", guestFormat(g32(c->r[ESP] + 8), c->r[ESP] + 12).c_str()); }
+		real(c);
+		return;
+	}
+	if (id == GAME_VERBOSE)   // X_Verbose::printFormatted(text), __fastcall
+	{
+		static int n = 0;
+		if (n < 200) { n++; rt::log("[game] %s", gstr(c->r[ECX], 400).c_str()); }
+		real(c);
+		return;
+	}
 	if (!enabled()) { real(c); return; }
 	uint32_t ecx = c->r[ECX], esp = c->r[ESP];
 	switch (id)

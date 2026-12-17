@@ -74,3 +74,7 @@
 
 # ---- Bink movies: the destination rectangle (P_D3D::DRV_playVideo)
 38 mid  e2_d3d8_driver_mfc.dll "8B 54 24 54 8B 44 24 58 8B 4C 24 24 68 00 00 80 3F"
+
+# ---- the game's own error and verbose messages into our log (runtime/widescreen.cpp: gameMessage)
+39 wrap rlmfc.dll ?setError@R_Exception@@QAAXPBDZZ
+40 wrap X_HelpersMFC.dll ?printFormatted@X_Verbose@@SIXPBD@Z

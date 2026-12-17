@@ -817,6 +817,21 @@ IMP_STD(K, WriteFile, 5)
 	if (!f || f->fd < 0) { SET(0); return; }
 	ssize_t n = write(f->fd, guest::host(ARG(1)), ARG(2));
 	if (n < 0) { SET(0); return; }
+	// the game's own error report (C:\Temp\MaxPayneErrors.txt) goes into our log too
+	if (strcasestr(f->path.c_str(), "errors.txt"))
+	{
+		std::string t((const char*)guest::host(ARG(1)), (size_t)n);
+		size_t a = 0;
+		while (a < t.size())
+		{
+			size_t b = t.find('\n', a);
+			if (b == std::string::npos) b = t.size();
+			std::string line = t.substr(a, b - a);
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+			if (!line.empty()) log("[game error] %s", line.c_str());
+			a = b + 1;
+		}
+	}
 	if (ARG(3)) guest::store<uint32_t>(ARG(3), (uint32_t)n);
 	SET(1);
 }
