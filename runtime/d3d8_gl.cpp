@@ -12,6 +12,7 @@
 // - Textures upload from their guest memory when their version changed (locks); DXT goes to the GPU when it has
 //   S3TC, else it is decoded here. Static buffers live in GL buffers; dynamic ones are streamed per draw.
 #include <GLES3/gl3.h>
+#include <EGL/egl.h>
 #include <GLES2/gl2ext.h>
 
 #include <algorithm>
@@ -960,6 +961,34 @@ GLenum glPrim(uint32_t p)
 }
 
 // a vertex attribute pointer for one element
+// streaming data (dynamic buffers, draws from memory): one big buffer each for vertices and indices, written at a
+// moving offset through unsynchronised mappings; orphaned when full. Cheaper than glBufferData per draw.
+struct Ring
+{
+	GLuint id = 0; GLenum target = 0; size_t size = 0, pos = 0;
+	size_t put(const void* src, size_t n)
+	{
+		glBindBuffer(target, id);
+		pos = (pos + 15) & ~(size_t)15;
+		if (pos + n > size)
+		{
+			size = std::max(size, (n + 0xfffff) & ~(size_t)0xfffff);
+			glBufferData(target, (GLsizeiptr)size, nullptr, GL_STREAM_DRAW);
+			pos = 0;
+		}
+		void* m = glMapBufferRange(target, (GLintptr)pos, (GLsizeiptr)n, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+		if (m) { memcpy(m, src, n); glUnmapBuffer(target); }
+		else glBufferSubData(target, (GLintptr)pos, (GLsizeiptr)n, src);
+		size_t at = pos;
+		pos += n;
+		return at;
+	}
+};
+Ring vring, iring;
+typedef void (*PFN_DrawElementsBaseVertex)(GLenum, GLsizei, GLenum, const void*, GLint);
+PFN_DrawElementsBaseVertex pDrawElementsBaseVertex = nullptr;   // GLES 3.2 (looked up: not in every gl3.h)
+uint64_t upDyn = 0, upStatic = 0, upStaticCount = 0, upIdx = 0;
+
 void attrib(const Elem& e, GLsizei stride, uintptr_t base)
 {
 	GLuint loc = (GLuint)e.reg;
@@ -991,6 +1020,10 @@ void init()
 	glGenVertexArrays(1, &vao);
 	glGenBuffers(16, streamVbo);
 	glGenBuffers(1, &streamIbo);
+	glGenBuffers(1, &vring.id); vring.target = GL_ARRAY_BUFFER;
+	if (gles32) pDrawElementsBaseVertex = (PFN_DrawElementsBaseVertex)eglGetProcAddress("glDrawElementsBaseVertex");
+	if (!pDrawElementsBaseVertex) pDrawElementsBaseVertex = (PFN_DrawElementsBaseVertex)eglGetProcAddress("glDrawElementsBaseVertexEXT");
+	glGenBuffers(1, &iring.id); iring.target = GL_ELEMENT_ARRAY_BUFFER;
 	ready = true;
 	log("gles: renderer ready (S3TC %s [s3tc %d, dxt1 %d], GLES 3.2 %s)", s3tc ? "on the GPU" : "decoded on the CPU",
 		glctx::hasExt("GL_EXT_texture_compression_s3tc"), glctx::hasExt("GL_EXT_texture_compression_dxt1"), gles32 ? "yes" : "no");
@@ -1103,17 +1136,28 @@ void draw(const DrawCall& d)
 	if (d.indexed) { first = up ? 0 : st.baseVertex; vcount = d.minIndex + d.numVertices; }
 	else { first = d.start; vcount = nv; }
 	int drawFirst = d.indexed ? 0 : (int)d.start;
+	// indexed draws from streaming data only: upload just the vertices the indices reach
+	// (minIndex .. minIndex + numVertices) and shift the indices with a negative base vertex
+	bool allStream = true;
+	for (auto& e : L.elems)
+	{
+		if (up) break;
+		Obj* vb = st.streams[e.stream].vb;
+		if (vb && !((vb->usage & 0x200) || vb->pool == 2)) { allStream = false; break; }
+	}
+	bool trim = d.indexed && pDrawElementsBaseVertex && allStream && d.minIndex > 0;
+	uint32_t upFirst = trim ? first + d.minIndex : first, upCount = trim ? d.numVertices : vcount;
 	for (int s = 0; s < 16; s++)
 	{
-		std::vector<const Elem*> es;
-		for (auto& e : L.elems) if (e.stream == s) es.push_back(&e);
-		if (es.empty()) continue;
+		bool any = false;
+		for (auto& e : L.elems) if (e.stream == s) { any = true; break; }
+		if (!any) continue;
 		uint32_t stride = up ? d.upStride : st.streams[s].stride;
 		if (up && s == 0)
 		{
-			glBindBuffer(GL_ARRAY_BUFFER, streamVbo[0]);
-			glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)vcount * stride), guest::host(d.upVerts + first * stride), GL_STREAM_DRAW);
-			for (auto* e : es) attrib(*e, (GLsizei)stride, 0);
+			size_t at = vring.put(guest::host(d.upVerts + upFirst * stride), (size_t)upCount * stride);
+			upDyn += (uint64_t)upCount * stride;
+			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;
 			continue;
 		}
@@ -1122,12 +1166,12 @@ void draw(const DrawCall& d)
 		bool dynamic = (vb->usage & 0x200) || vb->pool == 2;
 		if (dynamic)
 		{
-			uint64_t bytes = (uint64_t)vcount * stride, off = (uint64_t)first * stride;
+			uint64_t bytes = (uint64_t)upCount * stride, off = (uint64_t)upFirst * stride;
 			if (off >= vb->size) continue;
 			bytes = std::min<uint64_t>(bytes, vb->size - off);
-			glBindBuffer(GL_ARRAY_BUFFER, streamVbo[s]);
-			glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, guest::host(vb->data + (uint32_t)off), GL_STREAM_DRAW);
-			for (auto* e : es) attrib(*e, (GLsizei)stride, 0);
+			size_t at = vring.put(guest::host(vb->data + (uint32_t)off), (size_t)bytes);
+			upDyn += bytes;
+			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, at);
 			if (!d.indexed) drawFirst = 0;
 		}
 		else
@@ -1135,9 +1179,14 @@ void draw(const DrawCall& d)
 			GBuf* g = (GBuf*)vb->backend;
 			if (!g) { g = new GBuf; vb->backend = g; glGenBuffers(1, &g->id); }
 			glBindBuffer(GL_ARRAY_BUFFER, g->id);
-			if (g->version != vb->version) { glBufferData(GL_ARRAY_BUFFER, vb->size, guest::host(vb->data), GL_STATIC_DRAW); g->version = vb->version; }
+			if (g->version != vb->version)
+			{
+				glBufferData(GL_ARRAY_BUFFER, vb->size, guest::host(vb->data), GL_STATIC_DRAW);
+				g->version = vb->version;
+				upStatic += vb->size; upStaticCount++;
+			}
 			uintptr_t base = d.indexed ? (uintptr_t)st.baseVertex * stride : 0;
-			for (auto* e : es) attrib(*e, (GLsizei)stride, base);
+			for (auto& e : L.elems) if (e.stream == s) attrib(e, (GLsizei)stride, base);
 		}
 	}
 	GLenum prim = glPrim(d.prim);
@@ -1146,11 +1195,15 @@ void draw(const DrawCall& d)
 	bool i32 = up ? d.upIdxFmt == FMT_INDEX32 : (st.indices && st.indices->fmt == FMT_INDEX32);
 	uint32_t isz = i32 ? 4 : 2;
 	GLenum itype = i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+	auto drawIdx = [&](uintptr_t off) {
+		if (trim) pDrawElementsBaseVertex(prim, (GLsizei)nv, itype, (const void*)off, -(GLint)d.minIndex);
+		else glDrawElements(prim, (GLsizei)nv, itype, (const void*)off);
+	};
 	if (up)
 	{
-		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, streamIbo);
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)nv * isz), guest::host(d.upIdx), GL_STREAM_DRAW);
-		glDrawElements(prim, (GLsizei)nv, itype, nullptr);
+		size_t at = iring.put(guest::host(d.upIdx), (size_t)nv * isz);
+		upIdx += (uint64_t)nv * isz;
+		drawIdx(at);
 		return;
 	}
 	Obj* ib = st.indices;
@@ -1160,23 +1213,42 @@ void draw(const DrawCall& d)
 	{
 		uint64_t off = (uint64_t)d.start * isz, bytes = (uint64_t)nv * isz;
 		if (off + bytes > ib->size) return;
-		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, streamIbo);
-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)bytes, guest::host(ib->data + (uint32_t)off), GL_STREAM_DRAW);
-		glDrawElements(prim, (GLsizei)nv, itype, nullptr);
+		size_t at = iring.put(guest::host(ib->data + (uint32_t)off), (size_t)bytes);
+		upIdx += bytes;
+		drawIdx(at);
 	}
 	else
 	{
 		GBuf* g = (GBuf*)ib->backend;
 		if (!g) { g = new GBuf; ib->backend = g; glGenBuffers(1, &g->id); }
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g->id);
-		if (g->version != ib->version) { glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, guest::host(ib->data), GL_STATIC_DRAW); g->version = ib->version; }
-		glDrawElements(prim, (GLsizei)nv, itype, (const void*)((uintptr_t)d.start * isz));
+		if (g->version != ib->version)
+		{
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, guest::host(ib->data), GL_STATIC_DRAW);
+			g->version = ib->version;
+			upStatic += ib->size; upStaticCount++;
+		}
+		drawIdx((uintptr_t)d.start * isz);
 	}
 }
 
 void present()
 {
 	if (!ready) return;
+	{
+		static uint32_t frames = 0;
+		static auto t0 = std::chrono::steady_clock::now();
+		frames++;
+		auto now = std::chrono::steady_clock::now();
+		double sec = std::chrono::duration<double>(now - t0).count();
+		if (sec >= 10)
+		{
+			log("gles: %.1f fps; per frame: streamed vertices %llu KiB, indices %llu KiB, static buffers re-uploaded %.1f (%llu KiB)",
+				frames / sec, (unsigned long long)(upDyn / frames / 1024), (unsigned long long)(upIdx / frames / 1024),
+				(double)upStaticCount / frames, (unsigned long long)(upStatic / frames / 1024));
+			frames = 0; t0 = now; upDyn = upIdx = upStatic = upStaticCount = 0;
+		}
+	}
 	static auto last = std::chrono::steady_clock::now();
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
 	bool shown = glctx::present(mainColor, mainW, mainH);

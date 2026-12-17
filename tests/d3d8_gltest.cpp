@@ -191,6 +191,16 @@ int main(int argc, char** argv)
 		DrawCall d; d.prim = 4; d.count = 2; d.indexed = true; d.minIndex = 0; d.numVertices = 4; d.start = 0;
 		backend::draw(d);
 		save("5_menu_text_like");
+		// the same quad from vertices 4..7 of a bigger dynamic buffer (minIndex 4): only those are streamed
+		backend::clear(0, 0, 3, 0xff202020, 1.f, 0);
+		V q2[8]; for (int k = 0; k < 4; k++) { q2[k] = q[k]; q2[k].x += 5; q2[4 + k] = q[k]; }
+		Obj* vb2 = mk(VB); vb2->size = sizeof q2; vb2->data = guestCopy(q2, sizeof q2); vb2->usage = 0x208; vb2->version = 1;
+		uint16_t idx2[6] = {4, 5, 6, 6, 5, 7};
+		Obj* ib2 = mk(IB); ib2->size = sizeof idx2; ib2->data = guestCopy(idx2, sizeof idx2); ib2->fmt = FMT_INDEX16; ib2->usage = 0x208; ib2->version = 1;
+		st.streams[0].vb = vb2; st.indices = ib2;
+		DrawCall d2; d2.prim = 4; d2.count = 2; d2.indexed = true; d2.minIndex = 4; d2.numVertices = 4; d2.start = 0;
+		backend::draw(d2);
+		save("6_min_index");
 	}
 	printf("GL error at the end: 0x%x\n", glGetError());
 	return 0;
