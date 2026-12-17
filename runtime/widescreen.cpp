@@ -400,11 +400,11 @@ void mp2_mid(CPU* c, int id)
 	{
 	case SPRITE_CORNERS:   // fades and flashes: [esp+30h] left, [esp+1Ch] right, [esp+2Ch] top, [esp+20h] bottom
 	{
-		// the HUD fade layer, and any other sprite covering the whole 640x480 screen (tints and overlays of
+		// the HUD fade layer, and in the game (not the menus, whose pictures would stretch) any sprite covering the whole 640x480 screen (tints, overlays of
 		// scenes, like the hospital dream's), cover the whole widescreen; the sniper scope's own window stays
 		uint32_t o = c->r[ESI];
 		bool full = gf(esp + 0x30) <= 0.5f && gf(esp + 0x1C) >= 639.5f && gf(esp + 0x2C) <= 0.5f && gf(esp + 0x20) >= 479.5f;
-		if ((o == fadeSprite && fadeSprite) || (full && !keepSprites.count(o) && !scopePieces.count(o)))
+		if ((o == fadeSprite && fadeSprite) || (full && modeName == "game" && !keepSprites.count(o) && !scopePieces.count(o)))
 		{
 			sf(esp + 0x30, gf(esp + 0x30) - S.extX); sf(esp + 0x1C, gf(esp + 0x1C) + S.extX);
 			sf(esp + 0x2C, gf(esp + 0x2C) - S.extY); sf(esp + 0x20, gf(esp + 0x20) + S.extY);
