@@ -34,7 +34,8 @@ struct Options
 	std::set<uint32_t> setjmpThunks;                   // VAs of `jmp [setjmp slot]` stubs: direct calls to them are setjmp sites too
 	uint32_t setjmpSlot = 0;                           // VA of the IAT slot of _setjmp3 (0 = none): calls through it get a longjmp landing pad
 	const std::set<uint32_t>* funcEntries = nullptr;   // known function starts: jumps to them are tail calls
-	const RegSums* regSums = nullptr;                  // register summaries (analyzeRegs): narrower saves around direct calls
+	const RegSums* regSums = nullptr;
+	const std::map<uint32_t, uint32_t>* importTargets = nullptr;   // IAT slot -> lifted callee: `call [slot]` becomes a guarded direct call                  // register summaries (analyzeRegs): narrower saves around direct calls
 };
 
 // Register summaries of all functions in opt.funcEntries (fixpoint over the call graph).

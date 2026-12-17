@@ -98,7 +98,7 @@ int main(int argc, char** argv)
 		st.rs[RS_ALPHABLENDENABLE] = 1; st.rs[RS_SRCBLEND] = 5; st.rs[RS_DESTBLEND] = 6;
 		st.rs[RS_ZENABLE] = 0; st.rs[RS_LIGHTING] = 0;
 		DrawCall d; d.prim = 5; d.count = 2; d.upVerts = guestCopy(q, sizeof q); d.upStride = sizeof(V);
-		backend::draw(d);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d);   // the test sets st directly
 		save("1_rhw_texture");
 	}
 	// 2. a lit triangle in 3D: world/view/projection, directional light, material, depth test
@@ -124,7 +124,7 @@ int main(int argc, char** argv)
 		st.tss[0][TSS_COLOROP] = 2; st.tss[0][TSS_COLORARG1] = 0;   // SELECTARG1 DIFFUSE
 		st.tss[0][TSS_ALPHAOP] = 2; st.tss[0][TSS_ALPHAARG1] = 0;
 		DrawCall d; d.prim = 4; d.count = 1; d.upVerts = guestCopy(tri, sizeof tri); d.upStride = sizeof(V);
-		backend::draw(d);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d);   // the test sets st directly
 		save("2_lit_triangle");
 	}
 	// 3. DXT1 texture (4x4 blocks: red, green / blue, white) on an XYZRHW quad
@@ -141,7 +141,7 @@ int main(int argc, char** argv)
 		st.tex[0] = t;
 		st.rs[RS_ZENABLE] = 0; st.rs[RS_LIGHTING] = 0;
 		DrawCall d; d.prim = 5; d.count = 2; d.upVerts = guestCopy(q, sizeof q); d.upStride = sizeof(V);
-		backend::draw(d);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d);   // the test sets st directly
 		save("3_dxt1");
 	}
 	// 4. vs.1.1 + ps.1.1: m4x4 oPos, v0, c0 / mov oD0, v5 / mov oT0, v7; tex t0 / mul r0, t0, v0
@@ -165,7 +165,7 @@ int main(int argc, char** argv)
 		V tri[3] = {{-0.8f, -0.8f, 0.5f, 0xffff0000, 0, 1}, {0, 0.8f, 0.5f, 0xffffffff, 0.5f, 0}, {0.8f, -0.8f, 0.5f, 0xff0000ff, 1, 1}};
 		st.rs[RS_ZENABLE] = 0; st.rs[RS_CULLMODE] = 1;
 		DrawCall d; d.prim = 4; d.count = 1; d.upVerts = guestCopy(tri, sizeof tri); d.upStride = sizeof(V);
-		backend::draw(d);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d);   // the test sets st directly
 		save("4_sm11_shaders");
 	}
 	// 5. like the menu text: FVF XYZ|NORMAL|DIFFUSE|TEX1 from a vertex / index buffer, DXT3 texture modulated by the
@@ -192,7 +192,7 @@ int main(int argc, char** argv)
 		st.rs[RS_ALPHABLENDENABLE] = 1; st.rs[RS_SRCBLEND] = 5; st.rs[RS_DESTBLEND] = 6;
 		st.rs[RS_ZENABLE] = 1; st.rs[RS_ZFUNC] = 8; st.rs[RS_CULLMODE] = 1; st.rs[RS_LIGHTING] = 0;
 		DrawCall d; d.prim = 4; d.count = 2; d.indexed = true; d.minIndex = 0; d.numVertices = 4; d.start = 0;
-		backend::draw(d);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d);   // the test sets st directly
 		save("5_menu_text_like");
 		// the same quad from vertices 4..7 of a bigger dynamic buffer (minIndex 4): only those are streamed
 		backend::clear(0, 0, 3, 0xff202020, 1.f, 0);
@@ -202,7 +202,7 @@ int main(int argc, char** argv)
 		Obj* ib2 = mk(IB); ib2->size = sizeof idx2; ib2->data = guestCopy(idx2, sizeof idx2); ib2->fmt = FMT_INDEX16; ib2->usage = 0x208; ib2->version = 1;
 		st.streams[0].vb = vb2; st.indices = ib2;
 		DrawCall d2; d2.prim = 4; d2.count = 2; d2.indexed = true; d2.minIndex = 4; d2.numVertices = 4; d2.start = 0;
-		backend::draw(d2);
+		st.stateVersion++; st.transformVersion++; st.constVersion++; st.lightVersion++; backend::draw(d2);   // the test sets st directly
 		save("6_min_index");
 	}
 	backend::runOnRenderThread([](void*) { printf("GL error at the end: 0x%x\n", glGetError()); }, nullptr);

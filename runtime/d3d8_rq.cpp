@@ -208,6 +208,7 @@ void submit(bool wait)
 // ---- game side: what was sent last
 State sent;
 bool sentAny = false;
+uint32_t sentStateV = 0, sentTransformV = 0, sentConstV = 0, sentLightV = 0;
 std::unordered_map<uint32_t, Shader*> toldShaders;   // shader handle -> object the render thread knows
 uint64_t sentLights = 0;
 std::vector<std::pair<uint32_t, Light>> lightsCopy;
@@ -216,14 +217,23 @@ void syncState()
 {
 	uint32_t mask = 0;
 	auto diff = [&](const void* a, const void* b, size_t n, uint32_t bit) { if (!sentAny || memcmp(a, b, n)) mask |= bit; };
-	diff(st.rs, sent.rs, sizeof st.rs, 1);
-	diff(st.tss, sent.tss, sizeof st.tss, 2);
-	diff(st.tex, sent.tex, sizeof st.tex, 4);
+	// the big blocks are compared only when a setter touched them since the last draw (most draws change little)
+	bool sv = !sentAny || st.stateVersion != sentStateV, tv = !sentAny || st.transformVersion != sentTransformV, cv_ = !sentAny || st.constVersion != sentConstV;
+	sentStateV = st.stateVersion; sentTransformV = st.transformVersion; sentConstV = st.constVersion;
+	if (sv)
+	{
+		diff(st.rs, sent.rs, sizeof st.rs, 1);
+		diff(st.tss, sent.tss, sizeof st.tss, 2);
+		diff(st.tex, sent.tex, sizeof st.tex, 4);
+	}
 	diff(st.streams, sent.streams, sizeof st.streams, 8);
 	if (!sentAny || st.indices != sent.indices || st.baseVertex != sent.baseVertex || st.vs != sent.vs || st.ps != sent.ps) mask |= 16;
-	diff(st.vsConst, sent.vsConst, sizeof st.vsConst, 32);
-	diff(st.psConst, sent.psConst, sizeof st.psConst, 64);
-	diff(st.transform, sent.transform, sizeof st.transform, 128);
+	if (cv_)
+	{
+		diff(st.vsConst, sent.vsConst, sizeof st.vsConst, 32);
+		diff(st.psConst, sent.psConst, sizeof st.psConst, 64);
+	}
+	if (tv) diff(st.transform, sent.transform, sizeof st.transform, 128);
 	diff(st.material, sent.material, sizeof st.material, 256);
 	diff(st.clipPlane, sent.clipPlane, sizeof st.clipPlane, 512);
 	diff(st.viewport, sent.viewport, sizeof st.viewport, 1024);
@@ -247,7 +257,9 @@ void syncState()
 	}
 	// lights: only when something about them changed
 	bool lightsChanged = !sentAny || lightsCopy.size() != st.lights.size();
-	if (!lightsChanged)
+	bool lv = !sentAny || st.lightVersion != sentLightV;
+	sentLightV = st.lightVersion;
+	if (!lightsChanged && lv)
 	{
 		size_t i = 0;
 		for (auto& [k, l] : st.lights)

@@ -475,6 +475,7 @@ struct Gen
 	std::map<uint32_t, Ins>* code;
 	std::vector<std::string> unsup;
 	uint32_t setjmpSlot = 0;
+	const std::map<uint32_t, uint32_t>* importTargets = nullptr;
 	const std::set<uint32_t>* setjmpThunks = nullptr;
 	std::vector<uint32_t> sj;   // return addresses of the _setjmp3 call sites
 	const RegSums* sums = nullptr;   // register summaries: a direct call hands over R and takes back W of the callee
@@ -494,6 +495,25 @@ struct Gen
 		for (int k = 0; k < 8; k++) if ((m | 0x10) >> k & 1) o += fmt("%s = c->r[%d]; ", regName[k], k);
 		return o + "df = (uint8_t)c->df;";
 	}
+	void emitDirect(Emit& e, Ins& in, uint32_t target)
+	{
+		if (const Leaf* lf = target != entry ? leafBody(target) : nullptr)
+		{
+			std::string sbody;
+			size_t u = unsup.size();
+			for (Ins bi : lf->body) gen(bi, sbody);
+			if (unsup.size() == u && sbody.find("unsupported(") == std::string::npos && sbody.find("return") == std::string::npos)
+			{
+				e.line(fmt("/* inlined f_%08x */ esp -= 4; S32(esp, %s);", target, hex(in.next).c_str()));
+				e.o += sbody;
+				e.line("esp += " + std::to_string(4 + lf->pop) + ";");
+				return;
+			}
+			unsup.resize(u);
+		}
+		e.line(directCall(in.next, target, in.liveAfter));
+	}
+
 	std::string directCall(uint32_t ret, uint32_t target, uint8_t liveAfter)
 	{
 		uint8_t sv = 0xff, ld = 0xff;
@@ -1450,25 +1470,17 @@ struct Gen
 				}
 				else if (funcs && !funcs->count(target))
 					e.line(fmt("esp -= 4; S32(esp, %s); SAVE(); call_target(c, 0x%08xu); LOAD();", hex(in.next).c_str(), target));
-				else
-				{
-					bool done = false;
-					if (const Leaf* lf = target != entry ? leafBody(target) : nullptr)
-					{
-						std::string sbody;
-						size_t u = unsup.size();
-						for (Ins bi : lf->body) gen(bi, sbody);
-						if (unsup.size() == u && sbody.find("unsupported(") == std::string::npos && sbody.find("return") == std::string::npos)
-						{
-							e.line(fmt("/* inlined f_%08x */ esp -= 4; S32(esp, %s);", target, hex(in.next).c_str()));
-							e.o += sbody;
-							e.line("esp += " + std::to_string(4 + lf->pop) + ";");
-							done = true;
-						}
-						else unsup.resize(u);
-					}
-					if (!done) e.line(directCall(in.next, target, in.liveAfter));
-				}
+				else emitDirect(e, in, target);
+			}
+			else if (importTargets && t.type == X86_OP_MEM && t.mem.base == X86_REG_INVALID && t.mem.index == X86_REG_INVALID
+				&& t.mem.segment == X86_REG_INVALID && importTargets->count((uint32_t)t.mem.disp) && (uint32_t)t.mem.disp != setjmpSlot)
+			{
+				// an import from another module of the layout: called directly (and inlined when small) while the IAT
+				// slot holds the export the lifter resolved, through the dispatcher otherwise (runtime overrides)
+				uint32_t slot = (uint32_t)t.mem.disp, target = importTargets->at(slot);
+				e.line(fmt("if (G32(%s) == %s) {", hex(slot).c_str(), hex(target).c_str()));
+				emitDirect(e, in, target);
+				e.line("} else { uint32_t t = G32(" + hex(slot) + "); esp -= 4; S32(esp, " + hex(in.next) + "); SAVE(); ICALL(t); LOAD(); }");
 			}
 			else if (setjmpSlot && t.type == X86_OP_MEM && t.mem.base == X86_REG_INVALID && t.mem.index == X86_REG_INVALID && (uint32_t)t.mem.disp == setjmpSlot)
 			{
@@ -2415,6 +2427,7 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 	Result res;
 	Gen g{opt.funcEntries, entry, &code, {}};
 	g.setjmpSlot = opt.setjmpSlot;
+	g.importTargets = opt.importTargets;
 	g.setjmpThunks = &opt.setjmpThunks;
 	g.sums = getenv("MP2_NO_REGSUM") ? nullptr : opt.regSums;
 	std::string body;

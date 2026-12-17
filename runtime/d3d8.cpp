@@ -65,12 +65,20 @@ Obj* newObj(Kind k)
 	o->kind = k;
 	o->addr = gmalloc(16);
 	guest::store<uint32_t>(o->addr, vtables[k]);
-	guest::store<uint32_t>(o->addr + 4, 0x38443344);   // 'D3D8': a marker for debugging
+	guest::store<uint32_t>(o->addr + 4, 0x38443344);   // 'D3D8': marks a live object (cleared on release)
+	memcpy(guest::host(o->addr + 8), &o, sizeof o);   // the host object, so objectAt needs no map lookup
 	objects[o->addr] = o;
 	return o;
 }
 Obj* objectAt(uint32_t a)
 {
+	// every COM method call and SetTexture/SetStreamSource looks its object up: the guest block holds the pointer
+	if (a && (a & 3) == 0 && heapReadable(a, 16) && guest::load<uint32_t>(a + 4) == 0x38443344)
+	{
+		Obj* o;
+		memcpy(&o, guest::host(a + 8), sizeof o);
+		if (o && o->addr == a) return o;
+	}
 	std::lock_guard<std::recursive_mutex> l(mu);
 	auto it = objects.find(a);
 	return it == objects.end() ? nullptr : it->second;
@@ -84,6 +92,7 @@ static void release(Obj* o)
 	if (o->container) return;   // a texture's surface: freed with the texture
 	if (o->ownsData && o->data) gfree(o->data);
 	objects.erase(o->addr);
+	guest::store<uint32_t>(o->addr + 4, 0);
 	gfree(o->addr);
 	backend::destroy(o);   // deletes it once the render thread no longer uses it
 }
@@ -839,6 +848,7 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 		float* dst = m == 79 ? st.vsConst : st.psConst;
 		uint32_t lim = m == 79 ? 96 : 8;
 		for (uint32_t i = 0; i < ARG(3) && ARG(1) + i < lim; i++) memcpy(dst + 4 * (ARG(1) + i), guest::host(ARG(2) + 16 * i), 16);
+		st.constVersion++;
 		SET(OK);
 		return;
 	}

@@ -97,6 +97,59 @@ struct Space : lift::Reader
 		}
 		return 0;
 	}
+	// Every IAT slot whose import is exported by another module of the layout: slot -> the export's VA (the loader
+	// stores exactly that value, unless the runtime overrides the import; the lifted code checks before using it).
+	std::map<uint32_t, uint32_t> resolveImports()
+	{
+		std::map<uint32_t, uint32_t> out;
+		auto rd32 = [&](uint32_t va) { uint32_t v = 0; read(va, (uint8_t*)&v, 4); return v; };
+		auto str = [&](uint32_t va) { char nm[256] = {}; read(va, (uint8_t*)nm, 255); return std::string(nm); };
+		auto lower = [](std::string x) { for (auto& ch : x) ch = (char)tolower((unsigned char)ch); return x; };
+		for (auto& mp : mods)
+		{
+			PE& pe = *mp;
+			uint32_t pehdr = pe.rd<uint32_t>(0x3c);
+			uint32_t impRva = pe.rd<uint32_t>(pehdr + 24 + 96 + 8);
+			if (!impRva) continue;
+			for (uint32_t d = pe.base + impRva;; d += 20)
+			{
+				uint32_t oft = rd32(d), nameRva = rd32(d + 12), ft = rd32(d + 16);
+				if (!nameRva && !ft) break;
+				std::string dll = lower(str(pe.base + nameRva));
+				PE* tm = nullptr;
+				for (auto& o : mods) if (lower(o->name) == dll) tm = o.get();
+				if (!tm || tm == &pe) continue;
+				uint32_t th = tm->rd<uint32_t>(0x3c);
+				uint32_t expRva = tm->rd<uint32_t>(th + 24 + 96), expSize = tm->rd<uint32_t>(th + 24 + 100);
+				if (!expRva) continue;
+				uint32_t ed = tm->base + expRva;
+				uint32_t ordBase = rd32(ed + 16), nFn = rd32(ed + 20), nNames = rd32(ed + 24);
+				uint32_t aFn = tm->base + rd32(ed + 28), aNames = tm->base + rd32(ed + 32), aOrd = tm->base + rd32(ed + 36);
+				auto byIndex = [&](uint32_t i) -> uint32_t {
+					if (i >= nFn) return 0;
+					uint32_t r = rd32(aFn + 4 * i);
+					if (r >= expRva && r < expRva + expSize) return 0;   // forwarder
+					return r ? tm->base + r : 0;
+				};
+				std::map<std::string, uint32_t> names;
+				for (uint32_t k = 0; k < nNames; k++)
+				{
+					uint16_t oi = 0; read(aOrd + 2 * k, (uint8_t*)&oi, 2);
+					names[str(tm->base + rd32(aNames + 4 * k))] = byIndex(oi);
+				}
+				uint32_t t = oft ? oft : ft;
+				for (uint32_t k = 0;; k++)
+				{
+					uint32_t e = rd32(pe.base + t + 4 * k);
+					if (!e) break;
+					uint32_t v = (e & 0x80000000u) ? byIndex((e & 0xffff) - ordBase) : 0;
+					if (!(e & 0x80000000u)) { auto it = names.find(str(pe.base + e + 2)); if (it != names.end()) v = it->second; }
+					if (v) out[pe.base + ft + 4 * k] = v;
+				}
+			}
+		}
+		return out;
+	}
 };
 
 int main(int argc, char** argv)
@@ -135,6 +188,13 @@ int main(int argc, char** argv)
 			uint8_t b[6];
 			if (sp.read(e, b, 6) && b[0] == 0xff && b[1] == 0x25 && memcmp(b + 2, &opt.setjmpSlot, 4) == 0) opt.setjmpThunks.insert(e);
 		}
+	std::map<uint32_t, uint32_t> iat;
+	if (!getenv("MP2_NO_DIRECT_IMPORTS"))
+	{
+		for (auto& [slot, va] : sp.resolveImports()) if (funcs.count(va)) iat[slot] = va;
+		opt.importTargets = &iat;
+		fprintf(stderr, "imports bound at lift time: %zu\n", iat.size());
+	}
 	lift::RegSums sums;
 	if (!getenv("MP2_NO_REGSUM"))
 	{

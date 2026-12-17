@@ -85,7 +85,7 @@ struct State
 	Obj* renderTarget = nullptr;
 	Obj* depth = nullptr;
 	uint32_t backW = 0, backH = 0;
-	uint32_t stateVersion = 1, transformVersion = 1, lightVersion = 1;
+	uint32_t stateVersion = 1, transformVersion = 1, lightVersion = 1, constVersion = 1;
 	State();
 	uint32_t* transformOf(uint32_t d3dts);   // null for an unknown transform
 };
