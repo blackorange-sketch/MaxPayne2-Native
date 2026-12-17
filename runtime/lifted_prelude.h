@@ -7,6 +7,9 @@
 #define SAVE() do { c->r[0] = eax; c->r[1] = ecx; c->r[2] = edx; c->r[3] = ebx; c->r[4] = esp; c->r[5] = ebp; c->r[6] = esi; c->r[7] = edi; c->df = df; } while (0)
 #define SAVEFL() do { c->t_cf = cf; c->t_pf = pf; c->t_af = af; c->t_zf = zf; c->t_sf = sf; c->t_of = of; } while (0)
 #define LOADFL() do { cf = c->t_cf; pf = c->t_pf; af = c->t_af; zf = c->t_zf; sf = c->t_sf; of = c->t_of; } while (0)
+// x87 on a local stack copy (lift.cpp: static x87): fr[k] is c->st[(ft0 + k) & 7]; at offset d, c->top = ft0 - d
+#define FPU_IN(d) do { ft0 = (c->top + (uint32_t)(d)) & 7; for (int k_ = 0; k_ < 8; k_++) fr[k_] = c->st[(ft0 + k_) & 7]; } while (0)
+#define FPU_OUT(d) do { for (int k_ = 0; k_ < 8; k_++) c->st[(ft0 + k_) & 7] = fr[k_]; c->top = (ft0 - (uint32_t)(d)) & 7; } while (0)
 #define XSAVE() __builtin_memcpy(c->xmm, xm, sizeof xm)
 #define XLOAD() __builtin_memcpy(xm, c->xmm, sizeof xm)
 #define LOAD() do { eax = c->r[0]; ecx = c->r[1]; edx = c->r[2]; ebx = c->r[3]; esp = c->r[4]; ebp = c->r[5]; esi = c->r[6]; edi = c->r[7]; df = (uint8_t)c->df; } while (0)

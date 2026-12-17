@@ -2161,6 +2161,147 @@ static std::vector<uint32_t> ehContinuations(Reader& r, const std::map<uint32_t,
 	return std::vector<uint32_t>(conts.begin(), conts.end());
 }
 
+// ---- static x87 stack. The generated text of each instruction uses ST(c, i), fpush(c, v), fpop(c), farith(c, ...),
+// fxam(c), fstatus(c) and c->top steps; with a known offset d of the stack at each instruction (relative to the
+// function's entry, merged over the control flow) they become fr[(i - d) & 7] on a local copy of the stack.
+// SAVE / LOAD hand the copy over (FPU_OUT(d) / FPU_IN(d)); FPU_IN re-reads c->top, so a callee that leaves a value
+// on the stack (float results) is absorbed. Returns false (and leaves the texts alone) when anything does not fit.
+static size_t matchParen(const std::string& t, size_t open)
+{
+	int depth = 0;
+	for (size_t k = open; k < t.size(); k++)
+	{
+		if (t[k] == '(') depth++;
+		else if (t[k] == ')' && --depth == 0) return k;
+	}
+	return std::string::npos;
+}
+static std::vector<std::string> splitArgs(const std::string& t)
+{
+	std::vector<std::string> a;
+	int depth = 0;
+	size_t st = 0;
+	for (size_t k = 0; k < t.size(); k++)
+	{
+		if (t[k] == '(') depth++;
+		else if (t[k] == ')') depth--;
+		else if (t[k] == ',' && depth == 0) { a.push_back(t.substr(st, k - st)); st = k + 1; }
+	}
+	a.push_back(t.substr(st));
+	for (auto& x : a) { size_t b = x.find_first_not_of(' '), e = x.find_last_not_of(' '); x = b == std::string::npos ? "" : x.substr(b, e - b + 1); }
+	return a;
+}
+// rewrites t at stack offset d (updated); false if some FPU use cannot be made static
+static bool fpuRewrite(const std::string& t, int& d, std::string& out, bool& any)
+{
+	auto idx = [&](int i) { return (i - d) & 7; };
+	auto starts = [&](size_t p, const char* w) { return t.compare(p, strlen(w), w) == 0; };
+	for (size_t p = 0; p < t.size();)
+	{
+		if (starts(p, "ST(c, "))
+		{
+			size_t q = p + 6, e = q;
+			while (e < t.size() && isdigit((unsigned char)t[e])) e++;
+			if (e == q || e >= t.size() || t[e] != ')') return false;
+			out += fmt("fr[%d]", idx(atoi(t.c_str() + q)));
+			any = true;
+			p = e + 1;
+			continue;
+		}
+		if (starts(p, "fpush(c, "))
+		{
+			size_t close = matchParen(t, p + 5);
+			if (close == std::string::npos) return false;
+			std::string inner;
+			if (!fpuRewrite(t.substr(p + 9, close - (p + 9)), d, inner, any)) return false;
+			d++;
+			out += fmt("(fr[%d] = (", idx(0)) + inner + "))";
+			any = true;
+			p = close + 1;
+			continue;
+		}
+		if (starts(p, "fpop(c)")) { out += "((void)0)"; d--; any = true; p += 7; continue; }
+		if (starts(p, "farith(c, "))
+		{
+			size_t close = matchParen(t, p + 6);
+			if (close == std::string::npos) return false;
+			auto a = splitArgs(t.substr(p + 10, close - (p + 10)));
+			if (a.size() != 5) return false;
+			std::string other;
+			if (!fpuRewrite(a[2], d, other, any)) return false;
+			int dst = atoi(a[1].c_str());
+			std::string r = fmt("fr[%d]", idx(dst));
+			out += "{ double a_ = " + r + ", o_ = (" + other + "); " + r + " = fround(c, (" + a[3] + ") ? fapply(" + a[0] + ", o_, a_) : fapply(" + a[0] + ", a_, o_)); }";
+			if (a[4] == "true") d--;
+			else if (a[4] != "false") return false;
+			any = true;
+			p = close + 1;
+			continue;
+		}
+		if (starts(p, "fxam(c)")) { out += fmt("fxamv(c, fr[%d])", idx(0)); any = true; p += 7; continue; }
+		if (starts(p, "fstatus(c)")) { out += fmt("(uint16_t)(c->fcc | (((ft0 - %du) & 7) << 11))", (unsigned)d); any = true; p += 10; continue; }
+		if (starts(p, "c->top = (c->top + 1) & 7;")) { d--; any = true; p += 26; continue; }
+		if (starts(p, "c->top = (c->top - 1) & 7;")) { d++; any = true; p += 26; continue; }
+		if (starts(p, "c->top") || starts(p, "c->st[") || starts(p, "ST(c,") || starts(p, "fpush(c") || starts(p, "farith(c")) return false;
+		if (starts(p, "SAVE();")) { out += fmt("SAVE(); FPU_OUT(%d);", d); p += 7; continue; }
+		if (starts(p, "c->df = df;")) { out += fmt("c->df = df; FPU_OUT(%d);", d); p += 11; continue; }
+		if (starts(p, "LOAD();")) { out += fmt("LOAD(); FPU_IN(%d);", d); p += 7; continue; }
+		if (starts(p, "df = (uint8_t)c->df;")) { out += fmt("df = (uint8_t)c->df; FPU_IN(%d);", d); p += 20; continue; }
+		out += t[p++];
+	}
+	return true;
+}
+static bool fpuStaticRewrite(uint32_t entry, const std::map<uint32_t, Ins>& code, std::map<uint32_t, std::string>& texts)
+{
+	// which instructions use the FPU at all
+	bool uses = false;
+	for (auto& [va, t] : texts)
+		if (t.find("ST(c,") != std::string::npos || t.find("fpush(c") != std::string::npos || t.find("fpop(c)") != std::string::npos ||
+			t.find("farith(c") != std::string::npos || t.find("c->top") != std::string::npos || t.find("fstatus(c)") != std::string::npos ||
+			t.find("fxam(c)") != std::string::npos)
+		{ uses = true; break; }
+	if (!uses) return false;
+	// stack offset per instruction: forward over the control flow from the entry
+	std::map<uint32_t, int> din;
+	std::vector<uint32_t> work{entry};
+	din[entry] = 0;
+	std::map<uint32_t, std::string> outText;
+	while (!work.empty())
+	{
+		uint32_t va = work.back();
+		work.pop_back();
+		auto it = code.find(va);
+		if (it == code.end()) continue;
+		int d = din[va];
+		std::string o;
+		bool any = false;
+		if (!fpuRewrite(texts[va], d, o, any)) return false;
+		if (d < -8 || d > 8) return false;
+		auto flow = [&](uint32_t to) -> bool {
+			if (!code.count(to)) return true;
+			auto f = din.find(to);
+			if (f == din.end()) { din[to] = d; work.push_back(to); return true; }
+			return f->second == d;   // two paths with different stacks: leave the function dynamic
+		};
+		const Ins& i = it->second;
+		if (!i.terminal && !flow(i.next)) return false;
+		for (uint32_t s2 : i.succ) if (!flow(s2)) return false;
+	}
+	// every instruction reached? (others: dynamic)
+	for (auto& [va, i] : code) if (!din.count(va)) return false;
+	// rewrite for real
+	for (auto& [va, t] : texts)
+	{
+		int d = din[va];
+		std::string o;
+		bool any = false;
+		if (!fpuRewrite(t, d, o, any)) return false;
+		outText[va] = o;
+	}
+	texts.swap(outText);
+	return true;
+}
+
 Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 {
 	std::map<uint32_t, Ins> code;
@@ -2275,15 +2416,24 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 		labels.insert(entry);
 		body += fmt("\tgoto L_%08x;\n", entry);
 	}
+	std::map<uint32_t, std::string> texts;
+	for (auto& [va, i] : code)
+	{
+		std::string& t = texts[va];
+		if (i.id == 0) { g.unsup.push_back(fmt("%08x (bad)", va)); t += "\tunsupported(c, " + hex(va) + ", \"undecodable\");\n"; }
+		else g.gen(i, t);
+		if (!i.terminal && !code.count(i.next))
+			t += "\tunsupported(c, " + hex(va) + ", \"falls off the decoded function\");\n";
+		res.instructions++;
+	}
+	// x87 with a static stack: when every instruction's stack offset is known at lift time, ST(i) becomes a local
+	// fr[...] with a constant index (registers for the compiler) instead of c->st[(c->top + i) & 7]
+	bool fpuStatic = ehConts.empty() && !getenv("MP2_NO_FPU_STATIC") && fpuStaticRewrite(entry, code, texts);
 	for (auto& [va, i] : code)
 	{
 		if (labels.count(va)) body += fmt("L_%08x:;\n", va);
 		body += fmt("\t/* %08x %s %s */\n", va, i.mn.c_str(), i.ops.c_str());
-		if (i.id == 0) { g.unsup.push_back(fmt("%08x (bad)", va)); body += "\tunsupported(c, " + hex(va) + ", \"undecodable\");\n"; }
-		else g.gen(i, body);
-		if (!i.terminal && !code.count(i.next))
-			body += "\tunsupported(c, " + hex(va) + ", \"falls off the decoded function\");\n";
-		res.instructions++;
+		body += texts[va];
 	}
 
 	const std::set<uint32_t>& hooks = hookSet();
@@ -2317,6 +2467,7 @@ Result liftFunction(Reader& r, uint32_t entry, const Options& opt)
 	head += "\tuint8_t cf = 0, pf = 0, af = 0, zf = 0, sf = 0, of = 0, df = (uint8_t)c->df;\n";
 	head += fmt("\tTRACE_FN(0x%08xu);\n", entry);
 	head += "\t(void)cf; (void)pf; (void)af; (void)zf; (void)sf; (void)of; (void)df;\n";
+	if (fpuStatic) head += "\tdouble fr[8]; uint32_t ft0; FPU_IN(0);\n";
 	if (entryFlagNeed(entry)) head += "\tLOADFL();\n";
 	if (!g.sj.empty())
 	{

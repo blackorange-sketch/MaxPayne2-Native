@@ -113,6 +113,21 @@ template <class F> static inline void fxam(F* c)
 	if (std::signbit(v)) cc |= 0x0200;
 	c->fcc = cc;
 }
+// FXAM on a value (static x87 stack)
+template <class F> static inline void fxamv(F* c, double v)
+{
+	uint16_t cc;
+	switch (std::fpclassify(v))
+	{
+	case FP_NAN: cc = 0x0100; break;
+	case FP_INFINITE: cc = 0x0500; break;
+	case FP_ZERO: cc = 0x4000; break;
+	case FP_SUBNORMAL: cc = 0x4400; break;
+	default: cc = 0x0400; break;
+	}
+	if (std::signbit(v)) cc |= 0x0200;
+	c->fcc = cc;
+}
 template <class F> static inline uint16_t fstatus(F* c) { return (uint16_t)(c->fcc | (c->top << 11)); }
 
 // ---- SSE
