@@ -35,7 +35,7 @@ enum Hook
 	GAMEMODE_RENDER = 26, GAMEMODE_DTOR = 27, HEIGHT_MULT = 28, HEIGHT_SITE_FIRST = 29, HEIGHT_SITE_LAST = 33,
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
-	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47,
+	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
 	HOOK_COUNT = 64
 };
 
@@ -362,6 +362,27 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		real(c);
 		return;
 	}
+	if (id == MSG_PARSE || id == MSG_PARSE_STRING)   // __fastcall: ecx = the message text; returns the parsed message or 0
+	{
+		std::string text = gstr(c->r[ECX], 300);
+		real(c);
+		bool ok = c->r[EAX] != 0;
+		static std::unordered_set<std::string> seen;
+		static int lines = 0;
+		if (lines < 700 && seen.insert(text).second)
+		{
+			lines++;
+			rt::log("[script]%s %s", ok ? "" : " FAILED:", text.c_str());
+		}
+		return;
+	}
+	if (id == MSG_WARNING)
+	{
+		static int lines = 0;
+		if (lines < 200) { lines++; rt::log("[script warning] %s", gstr(c->r[ECX], 400).c_str()); }
+		real(c);
+		return;
+	}
 	if (id == DIAG_COLOR_BITMAP || id == DIAG_COLOR_TEXT)
 	{
 		// colours (alpha = opacity) the HUD gives its sprites and texts: logged when an object's alpha changes a lot
@@ -370,7 +391,8 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint32_t, float> lastA;
 		static int lines = 0;
 		auto it = lastA.find(self);
-		if (modeName == "game" && lines < 250 && (it == lastA.end() || fabsf(it->second - a) > 0.2f || (a == 0) != (it->second == 0)))
+		auto cat = [](float x) { return x <= 0 ? 0 : x >= 254.5f ? 2 : 1; };
+		if (modeName == "game" && lines < 250 && (it == lastA.end() || cat(it->second) != cat(a)))
 		{
 			lines++;
 			lastA[self] = a;

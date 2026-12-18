@@ -87,3 +87,8 @@
 45 wrap X_GameObjectsMFC.dll ?getCameraPathRunning@X_Crosshair@@SI_NXZ
 46 wrap e2mfc.dll ?setColor@P_BitmapInterface@@QAEXABVG_FColor@@@Z
 47 wrap e2mfc.dll ?setColor@P_Text@@QAEXABVG_FColor@@@Z
+
+# ---- the game's script messages: what is parsed (and whether it parses), queue warnings
+48 wrap X_MessageMFC.dll ?parseMessageWithErrorLog@X_Message@@CIPAV1@PBDPBVX_MessageLocalReceivers@@0@Z
+49 wrap X_MessageMFC.dll ?logWarning@X_MessageQueue@@CIXPBD@Z
+50 wrap X_MessageMFC.dll ?parseMessageString@X_Message@@SIPAV1@PBD@Z
