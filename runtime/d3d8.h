@@ -112,6 +112,7 @@ uint32_t pitchOf(uint32_t fmt, uint32_t w);
 uint32_t levelSize(uint32_t fmt, uint32_t w, uint32_t h);
 void draw(const DrawCall& d);
 void present();
+void requestFrameDump();   // describe the next frame draw by draw in the log
 
 // The renderer behind the recorded state (d3d8_null.cpp until the OpenGL ES backend exists).
 // The game thread talks to backend:: (d3d8_rq.cpp): it records commands with snapshots of the state and of the

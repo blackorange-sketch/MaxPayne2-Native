@@ -419,6 +419,9 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		{
 			last[key] = r;
 			lines[id - DIAG_FIRST]++;
+			// the crosshair appeared (weapon raised, HUD on): describe the next frames draw by draw
+			static int dumps = 0;
+			if (id == 44 && r && dumps < 2) { dumps++; d3d8::requestFrameDump(); }
 			if (hasArg) rt::log("diag: %s(%08x, %u) -> %u", names[id - DIAG_FIRST], self, arg, r);
 			else rt::log("diag: %s(%08x) -> %u", names[id - DIAG_FIRST], self, r);
 		}

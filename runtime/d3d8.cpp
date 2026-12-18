@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdarg>
 // d3d8.dll for the game's render driver (e2_d3d8_driver_mfc.dll): Direct3D 8 as COM objects in guest memory.
 //
@@ -1093,11 +1094,14 @@ void draw(const DrawCall& d)
 	if (dumpThis) dumpDraw(d);
 	backend::draw(d);
 }
+static std::atomic<int> dumpRequests{0};
+void requestFrameDump() { dumpRequests++; }
 void present()
 {
 	frames++;
 	if (dumpThis) log("d3d8: end of the dumped frame %llu", (unsigned long long)frames - 1);
 	dumpThis = frames == 600 || frames == 3000;
+	if (!dumpThis && dumpRequests.load() > 0) { dumpRequests--; dumpThis = true; }
 	if (dumpThis) log("d3d8: frame %llu, draw by draw:", (unsigned long long)frames);
 	backend::present();
 	static auto last = std::chrono::steady_clock::now();
