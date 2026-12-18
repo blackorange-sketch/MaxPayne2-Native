@@ -1056,6 +1056,11 @@ static void dumpDraw(const DrawCall& d)
 		log("    world %.3g %.3g %.3g %.3g | %.3g %.3g %.3g | view diag %.3g %.3g %.3g t %.3g %.3g %.3g | proj %.3g %.3g %.3g %.3g %.3g | fog %u clip %u vp %u %u %u %u",
 			W[0], W[5], W[10], W[15], W[12], W[13], W[14], V[0], V[5], V[10], V[12], V[13], V[14], P[0], P[5], P[10], P[11], P[14],
 			st.rs[RS_FOGENABLE], st.rs[136], st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
+		if (st.ps)
+			log("    ps constants c0 %.3g %.3g %.3g %.3g | c1 %.3g %.3g %.3g %.3g | c2 %.3g %.3g %.3g %.3g | c4 %.3g %.3g %.3g %.3g | tss0 ttf %u tci %u",
+				st.psConst[0], st.psConst[1], st.psConst[2], st.psConst[3], st.psConst[4], st.psConst[5], st.psConst[6], st.psConst[7],
+				st.psConst[8], st.psConst[9], st.psConst[10], st.psConst[11], st.psConst[16], st.psConst[17], st.psConst[18], st.psConst[19],
+				st.tss[0][TSS_TEXTURETRANSFORMFLAGS], st.tss[0][TSS_TEXCOORDINDEX]);
 		for (uint32_t k = 0; k < 3; k++)
 		{
 			uint32_t isz = st.indices->fmt == FMT_INDEX32 ? 4 : 2;

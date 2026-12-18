@@ -370,7 +370,7 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint32_t, float> lastA;
 		static int lines = 0;
 		auto it = lastA.find(self);
-		if (lines < 250 && (it == lastA.end() || fabsf(it->second - a) > 0.2f || (a == 0) != (it->second == 0)))
+		if (modeName == "game" && lines < 250 && (it == lastA.end() || fabsf(it->second - a) > 0.2f || (a == 0) != (it->second == 0)))
 		{
 			lines++;
 			lastA[self] = a;

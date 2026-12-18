@@ -188,6 +188,29 @@ typedef int (*PFN_reportActual)(void*, int64_t);
 static void* hintSession = nullptr;
 static PFN_reportActual hintReport = nullptr;
 #endif
+int thermalStatus()
+{
+#ifdef __ANDROID__
+	typedef void* (*PFN_acquire)();
+	typedef int (*PFN_status)(void*);
+	static void* mgr = nullptr;
+	static PFN_status status = nullptr;
+	static bool tried = false;
+	if (!tried)
+	{
+		tried = true;
+		if (void* lib = dlopen("libandroid.so", RTLD_NOW))
+		{
+			auto acquire = (PFN_acquire)dlsym(lib, "AThermal_acquireManager");
+			status = (PFN_status)dlsym(lib, "AThermal_getCurrentThermalStatus");
+			if (acquire && status) mgr = acquire();
+		}
+	}
+	return mgr && status ? status(mgr) : -1;
+#else
+	return -1;
+#endif
+}
 void boostThisThread(bool prime)
 {
 #ifdef __ANDROID__

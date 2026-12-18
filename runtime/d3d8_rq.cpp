@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+namespace rt { void startCpuSampler(uint32_t tid); }   // rt.cpp: SIGPROF sampling of the calling thread
 namespace d3d8
 {
 namespace glb
@@ -180,6 +181,7 @@ bool started = false;
 void renderLoop()
 {
 	glctx::boostThisThread(false);
+	rt::startCpuSampler(9999);   // the render thread in the CPU profile as "thread 9999"
 	for (;;)
 	{
 		std::unique_lock<std::mutex> l(mu);

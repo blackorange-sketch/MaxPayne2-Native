@@ -19,5 +19,6 @@ void setWindow(ANativeWindow* w);              // JNI: surfaceCreated / surfaceC
 uint64_t framesShown();
 // CPU placement: the game thread on the fastest cores (prime), the render thread on the next fastest
 void boostThisThread(bool prime);
+int thermalStatus();   // Android AThermal status 0 none .. 6 shutdown, -1 unknown
 void gameFrame();                              // the game thread finished a frame: performance hints
 }

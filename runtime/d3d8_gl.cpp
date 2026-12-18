@@ -1332,6 +1332,7 @@ void draw(const DrawCall& d)
 	}
 }
 
+static double swapMs = 0;   // time in glctx::present (blit + eglSwapBuffers) since the last fps line
 void present()
 {
 	cursorShown = cursorThisFrame;
@@ -1345,15 +1346,28 @@ void present()
 		double sec = std::chrono::duration<double>(now - t0).count();
 		if (sec >= 10)
 		{
-			log("gles: %.1f fps; per frame: streamed vertices %llu KiB, indices %llu KiB, static buffers re-uploaded %.1f (%llu KiB)",
+			// what limits the frame rate: render thread CPU, time waiting in the swap (GPU), GPU load and clock, heat
+			struct timespec ts;
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+			static double cpu0 = 0;
+			double cpu = ts.tv_sec + ts.tv_nsec * 1e-9, cpuUsed = cpu - cpu0;
+			cpu0 = cpu;
+			auto readInt = [](const char* path) -> long { FILE* f = fopen(path, "r"); if (!f) return -1; long v = -1; if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); return v; };
+			long busy = readInt("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+			long clk = readInt("/sys/class/kgsl/kgsl-3d0/gpuclk");
+			log("gles: %.1f fps; per frame: streamed vertices %llu KiB, indices %llu KiB, static buffers re-uploaded %.1f (%llu KiB); "
+				"render thread busy %.0f%%, in swap %.1f ms/frame; GPU busy %ld%% at %ld MHz; thermal status %d",
 				frames / sec, (unsigned long long)(upDyn / frames / 1024), (unsigned long long)(upIdx / frames / 1024),
-				(double)upStaticCount / frames, (unsigned long long)(upStatic / frames / 1024));
-			frames = 0; t0 = now; upDyn = upIdx = upStatic = upStaticCount = 0;
+				(double)upStaticCount / frames, (unsigned long long)(upStatic / frames / 1024),
+				100.0 * cpuUsed / sec, swapMs / frames, busy, clk > 0 ? clk / 1000000 : clk, glctx::thermalStatus());
+			frames = 0; t0 = now; upDyn = upIdx = upStatic = upStaticCount = 0; swapMs = 0;
 		}
 	}
 	static auto last = std::chrono::steady_clock::now();
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
+	auto sw0 = std::chrono::steady_clock::now();
 	bool shown = glctx::present(mainColor, mainW, mainH);
+	swapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sw0).count();
 	sh::reset();   // the blit used its own program, buffers and state
 	GLenum e = glGetError();
 	static int errs = 0;
