@@ -19,7 +19,7 @@ import java.util.List;
 public class TouchControls extends View {
     // DirectInput scan codes of the game's default bindings
     static final int DIK_ESC = 0x01, DIK_W = 0x11, DIK_S = 0x1f, DIK_A = 0x1e, DIK_D = 0x20, DIK_R = 0x13, DIK_E = 0x12,
-            DIK_SPACE = 0x39, DIK_C = 0x2e, DIK_LSHIFT = 0x2a, DIK_TAB = 0x0f, DIK_ENTER = 0x1c, DIK_NUMPAD1 = 0x4f;
+            DIK_SPACE = 0x39, DIK_C = 0x2e, DIK_LSHIFT = 0x2a, DIK_TAB = 0x0f, DIK_ENTER = 0x1c, DIK_F = 0x21;
     static final int MOUSE = 0x1000, WHEEL_UP = 0x2000;   // pseudo codes: MOUSE + button, wheel
 
     static class Btn {
@@ -60,10 +60,8 @@ public class TouchControls extends View {
         buttons.add(new Btn("WPN", WHEEL_UP, 0.93f, 0.25f, 0.06f));
         buttons.add(new Btn("PILLS", DIK_TAB, 0.82f, 0.20f, 0.055f));
         buttons.add(new Btn("II", DIK_ESC, 0.965f, 0.07f, 0.045f));
-        // Payne Evolution: aiming (the sniper-zoom action, key Numpad 1 in the default layout) is held to raise the
-        // gun, show the crosshair and HUD; a tap switches it on and off. MELEE is the middle mouse button.
-        Btn aimB = new Btn("AIM", DIK_NUMPAD1, 0.585f, 0.80f, 0.07f); aimB.toggle = true; buttons.add(aimB);
-        buttons.add(new Btn("MELEE", MOUSE + 2, 0.57f, 0.55f, 0.055f));
+        // Payne Evolution: weapons on the floor are picked up with a key ("pick up weapon": F or the middle mouse button)
+        buttons.add(new Btn("PICK", DIK_F, 0.57f, 0.55f, 0.055f));
         text.setTextAlign(Paint.Align.CENTER);
         text.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         ring.setStyle(Paint.Style.STROKE);
