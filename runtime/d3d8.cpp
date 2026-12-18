@@ -416,7 +416,7 @@ static void fillCaps(uint32_t p)
 	u(45, 0xffffff); u(46, 0xffffff); u(47, 16); u(48, 255);
 	u(49, 0xfffe0101);           // vs_1_1
 	u(50, 96);
-	u(51, 0xffff0103);           // ps_1_3: the game's ps_1_4 path draws characters black here; 1.3 picks its other shaders
+	u(51, 0xffff0104);           // ps_1_4: shader lighting (X_DetailLevel::sm_bPixelShaderSkinning) needs 1.4
 	f(52, 8.f);
 }
 

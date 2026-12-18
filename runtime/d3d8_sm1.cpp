@@ -42,14 +42,15 @@ int argCount(uint32_t op, bool vertex, uint32_t ver)
 	case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12: case 13: case 17: return 3;
 	case 20: case 21: case 22: case 23: case 24: return 3;  // mNxM
 	case 4: case 18: case 80: return 4;                    // mad lrp cnd
-	case 64: case 65: return 1;                            // texcoord texkill (1.x)
+	case 64: return ver >= 0x0104 ? 2 : 1;                 // texcoord (1.x) / texcrd dst, src (1.4)
+	case 65: return 1;                                     // texkill
 	case 66: return ver >= 0x0104 ? 2 : 1;                 // tex
 	case 67: case 68: case 69: case 70: case 71: case 72: case 73: case 74: case 77: return 2;
 	case 76: return 3;                                     // texm3x3spec dst, src, eye constant
 	case 75: return 2;
 	case 81: return 5;                                     // def
 	case 88: return 4;                                     // cmp (ps 1.2+)
-	case 89: return 3;                                     // dp2add? (unused in 1.x)
+	case 89: return 3;                                     // bem (ps 1.4)
 	}
 	(void)vertex;
 	return -1;
@@ -223,18 +224,31 @@ struct Translator
 			assign(a[0], out + ")");
 			return;
 		}
-		case 64:                                           // texcoord tN
-		{
+		case 64:
+			if (ver >= 0x0104)                             // texcrd rN, tM: the coordinates themselves
+			{
+				assign(a[0], coord14(a[1]));
+				return;
+			}
+		{                                                  // texcoord tN
 			int n = a[0].num();
 			texRegs.insert(n);
 			body += "  t" + std::to_string(n) + " = vec4(clamp(v_t[" + std::to_string(n) + "].xyz, 0.0, 1.0), 1.0);\n";
 			return;
 		}
-		case 65:                                           // texkill tN
+		case 65:                                           // texkill tN (1.4: rN or the coordinates tN)
+			if (ver >= 0x0104 && a[0].type() == ADDR) { body += "  if (any(lessThan(v_t[" + std::to_string(a[0].num()) + "].xyz, vec3(0.0)))) discard;\n"; return; }
 			body += "  if (any(lessThan(" + reg(a[0], false) + ".xyz, vec3(0.0)))) discard;\n";
 			return;
-		case 66:                                           // tex tN
-		{
+		case 66:
+			if (ver >= 0x0104)                             // texld rN, tM / rM: sampler N at the given coordinates
+			{
+				int n = a[0].num();
+				std::string c = a[1].type() == ADDR ? coord14(a[1]) : src(a[1]);
+				assign(a[0], sample(n, c));
+				return;
+			}
+		{                                                  // tex tN
 			int n = a[0].num();
 			texRegs.insert(n);
 			body += "  t" + std::to_string(n) + " = " + sample(n, "v_t[" + std::to_string(n) + "]") + ";\n";
@@ -294,8 +308,15 @@ struct Translator
 			err = "texm3x3diff";
 			return;
 		case 80:                                           // cnd dst, r0.a, a, b: a if r0.a > 0.5
-			assign(a[0], "mix(" + S(3) + ", " + S(2) + ", vec4(greaterThan((" + S(1) + ").wwww, vec4(0.5))))", coissue);
+			if (ver >= 0x0104) assign(a[0], "mix(" + S(3) + ", " + S(2) + ", vec4(greaterThan(" + S(1) + ", vec4(0.5))))", coissue);   // per component
+			else assign(a[0], "mix(" + S(3) + ", " + S(2) + ", vec4(greaterThan((" + S(1) + ").wwww, vec4(0.5))))", coissue);
 			return;
+		case 89:                                           // bem rN.xy, src0, src1 (ps 1.4): src0 + bump matrix N * src1
+		{
+			std::string b = "bem" + std::to_string(a[0].num() & 3), s0 = S(1), s1 = S(2);
+			assign(a[0], "vec4((" + s0 + ").x + dot(" + b + ".xy, (" + s1 + ").xy), (" + s0 + ").y + dot(" + b + ".zw, (" + s1 + ").xy), 0.0, 0.0)");
+			return;
+		}
 		case 88:                                           // cmp dst, c, a, b: a if c >= 0
 			assign(a[0], "mix(" + S(3) + ", " + S(2) + ", vec4(greaterThanEqual(" + S(1) + ", vec4(0.0))))", coissue);
 			return;
@@ -318,6 +339,18 @@ struct Translator
 	}
 
 	std::string header;   // def constants
+
+	// ps 1.4: a texture coordinate register as a source of texld/texcrd (only _dz / _dw modifiers, .xyz / .xyw)
+	std::string coord14(const Param& p)
+	{
+		std::string v = "v_t[" + std::to_string(p.num() & 7) + "]";
+		int sw = (p.tok >> 16) & 0xff;
+		if (sw == 0xf4) v = "(" + v + ").xyww";          // .xyw: projective coordinates in w
+		int m = (p.tok >> 24) & 0xf;
+		if (m == 9) v = "vec4((" + v + ").xy / (" + v + ").z, 1.0, 1.0)";
+		else if (m == 10) v = "vec4((" + v + ").xy / (" + v + ").w, 1.0, 1.0)";
+		return v;
+	}
 
 	std::string sample(int n, const std::string& coord)
 	{
@@ -368,7 +401,7 @@ std::string translate(const std::vector<uint32_t>& code, bool vertex, const Cont
 	{
 		g += "in vec4 v_c0;\nin vec4 v_c1;\nin vec4 v_t[8];\nin float v_fog;\nin float v_ez;\n";
 		g += "uniform vec4 pc[8];\nuniform vec4 bem0, bem1, bem2, bem3, beml0, beml1, beml2, beml3;\n";
-		for (int n = 0; n < 4; n++)
+		for (int n = 0; n < (t.ver >= 0x0104 ? 6 : 4); n++)
 		{
 			int k = cx.texKind[n];
 			if (k == 1) g += "uniform sampler2D s" + std::to_string(n) + ";\n";
