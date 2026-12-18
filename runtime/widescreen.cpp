@@ -35,6 +35,7 @@ enum Hook
 	GAMEMODE_RENDER = 26, GAMEMODE_DTOR = 27, HEIGHT_MULT = 28, HEIGHT_SITE_FIRST = 29, HEIGHT_SITE_LAST = 33,
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
+	DIAG_FIRST = 41, DIAG_LAST = 45,
 	HOOK_COUNT = 64
 };
 
@@ -359,6 +360,29 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static int n = 0;
 		if (n < 200) { n++; rt::log("[game] %s", gstr(c->r[ECX], 400).c_str()); }
 		real(c);
+		return;
+	}
+	if (id >= DIAG_FIRST && id <= DIAG_LAST)
+	{
+		// log the result when it changes (per object and argument), at most 150 lines per function
+		static const char* names[] = {"mouse isPressed", "mouse isSingleClicked", "control button get", "crosshair object", "camera path running"};
+		uint32_t self = c->r[ECX], arg = g32(c->r[ESP] + 4);
+		bool hasArg = id <= 42;
+		real(c);
+		uint32_t r = c->r[EAX];
+		if (id != 44) r &= 0xff;
+		else r = r != 0;
+		static std::unordered_map<uint64_t, uint32_t> last;
+		static int lines[8];
+		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
+		auto it = last.find(key);
+		if ((it == last.end() || it->second != r) && lines[id - DIAG_FIRST] < 150)
+		{
+			last[key] = r;
+			lines[id - DIAG_FIRST]++;
+			if (hasArg) rt::log("diag: %s(%08x, %u) -> %u", names[id - DIAG_FIRST], self, arg, r);
+			else rt::log("diag: %s(%08x) -> %u", names[id - DIAG_FIRST], self, r);
+		}
 		return;
 	}
 	if (!enabled()) { real(c); return; }

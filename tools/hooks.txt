@@ -78,3 +78,10 @@
 # ---- the game's own error and verbose messages into our log (runtime/widescreen.cpp: gameMessage)
 39 wrap rlmfc.dll ?setError@R_Exception@@QAAXPBDZZ
 40 wrap X_HelpersMFC.dll ?printFormatted@X_Verbose@@SIXPBD@Z
+
+# ---- diagnostics: what the game's input layer and crosshair see (logged when the result changes)
+41 wrap X_Inputmfc.dll ?isPressed@X_InputDeviceMouse@@QBE_NH@Z
+42 wrap X_Inputmfc.dll ?isSingleClicked@X_InputDeviceMouse@@QBE_NH@Z
+43 wrap X_Inputmfc.dll ?get@X_InputControlButton@@QBE_NXZ
+44 wrap X_GameObjectsMFC.dll ?getObjectToRender@X_Crosshair@@UAEPAVP_BaseObject@@_NPAVP_Camera@@@Z
+45 wrap X_GameObjectsMFC.dll ?getCameraPathRunning@X_Crosshair@@SI_NXZ
