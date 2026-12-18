@@ -85,3 +85,5 @@
 43 wrap X_Inputmfc.dll ?get@X_InputControlButton@@QBE_NXZ
 44 wrap X_GameObjectsMFC.dll ?getObjectToRender@X_Crosshair@@UAEPAVP_BaseObject@@_NPAVP_Camera@@@Z
 45 wrap X_GameObjectsMFC.dll ?getCameraPathRunning@X_Crosshair@@SI_NXZ
+46 wrap e2mfc.dll ?setColor@P_BitmapInterface@@QAEXABVG_FColor@@@Z
+47 wrap e2mfc.dll ?setColor@P_Text@@QAEXABVG_FColor@@@Z

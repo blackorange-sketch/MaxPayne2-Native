@@ -35,7 +35,7 @@ enum Hook
 	GAMEMODE_RENDER = 26, GAMEMODE_DTOR = 27, HEIGHT_MULT = 28, HEIGHT_SITE_FIRST = 29, HEIGHT_SITE_LAST = 33,
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
-	DIAG_FIRST = 41, DIAG_LAST = 45,
+	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47,
 	HOOK_COUNT = 64
 };
 
@@ -359,6 +359,23 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 	{
 		static int n = 0;
 		if (n < 200) { n++; rt::log("[game] %s", gstr(c->r[ECX], 400).c_str()); }
+		real(c);
+		return;
+	}
+	if (id == DIAG_COLOR_BITMAP || id == DIAG_COLOR_TEXT)
+	{
+		// colours (alpha = opacity) the HUD gives its sprites and texts: logged when an object's alpha changes a lot
+		uint32_t self = c->r[ECX], col = g32(c->r[ESP] + 4);
+		float r = gf(col), g = gf(col + 4), b = gf(col + 8), a = gf(col + 12);
+		static std::unordered_map<uint32_t, float> lastA;
+		static int lines = 0;
+		auto it = lastA.find(self);
+		if (lines < 250 && (it == lastA.end() || fabsf(it->second - a) > 0.2f || (a == 0) != (it->second == 0)))
+		{
+			lines++;
+			lastA[self] = a;
+			rt::log("diag: %s setColor(%08x) %.3f %.3f %.3f a %.3f", id == DIAG_COLOR_TEXT ? "text" : "sprite", self, r, g, b, a);
+		}
 		real(c);
 		return;
 	}

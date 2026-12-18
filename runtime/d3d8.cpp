@@ -873,6 +873,12 @@ static void deviceMethod(CPU* c, Obj* dv, int m)
 		st.shaders[h] = s;
 		guest::store<uint32_t>(ARG(2), h);
 		log("d3d8: pixel shader %08x: %zu code tokens (version %08x)", h, s->code.size(), s->code.empty() ? 0 : s->code[0]);
+		{
+			std::string hexs;
+			char b[12];
+			for (uint32_t t : s->code) { snprintf(b, sizeof b, "%08x ", t); hexs += b; }
+			log("d3d8: pixel shader %08x tokens: %s", h, hexs.c_str());
+		}
 		SET(OK);
 		return;
 	}
