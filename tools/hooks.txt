@@ -92,3 +92,7 @@
 48 wrap X_MessageMFC.dll ?parseMessageWithErrorLog@X_Message@@CIPAV1@PBDPBVX_MessageLocalReceivers@@0@Z
 49 wrap X_MessageMFC.dll ?logWarning@X_MessageQueue@@CIXPBD@Z
 50 wrap X_MessageMFC.dll ?parseMessageString@X_Message@@SIPAV1@PBD@Z
+
+# ---- character skinning done natively (runtime/skinning.cpp): before the loops of the driver's skinning function
+51 mid  e2_d3d8_driver_mfc.dll "39 5C 24 44 0F 85 ? ? ? ? 8B 45 10 33 FF"
+52 mid  e2_d3d8_driver_mfc.dll "8B 4D 18 FF 15 ? ? ? ? 8B 4D 10 89 44 24 4C 8B F9 33 C0"

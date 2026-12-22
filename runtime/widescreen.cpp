@@ -18,6 +18,7 @@
 #include "d3d8.h"
 #include "guest.h"
 #include "rt.h"
+#include "skinning.h"
 
 using d3d8::st;
 namespace backend = d3d8::backend;
@@ -36,6 +37,7 @@ enum Hook
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
+	SKIN_SIMPLE = 51, SKIN_GENERAL = 52,
 	HOOK_COUNT = 64
 };
 
@@ -501,6 +503,12 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 
 void mp2_mid(CPU* c, int id)
 {
+	if (id == SKIN_SIMPLE || id == SKIN_GENERAL)
+	{
+		static const uint32_t va = hookVa(SKIN_GENERAL);
+		skinningHook(c, id == SKIN_SIMPLE, va);
+		return;
+	}
 	if (!enabled()) return;
 	uint32_t esp = c->r[ESP];
 	switch (id)
