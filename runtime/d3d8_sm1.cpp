@@ -141,8 +141,9 @@ struct Translator
 		if (!m) m = 0xf;
 		std::string v = valueVec4;
 		int sh = d.shift();
-		if (sh > 0) v = "(" + v + " * " + std::to_string(1 << sh) + ".0)";
-		else if (sh < 0) v = "(" + v + " / " + std::to_string(1 << -sh) + ".0)";
+		// the value is an expression ("r1 + c1"): without its own brackets _x2 scaled only the last term
+		if (sh > 0) v = "((" + v + ") * " + std::to_string(1 << sh) + ".0)";
+		else if (sh < 0) v = "((" + v + ") / " + std::to_string(1 << -sh) + ".0)";
 		if (d.sat()) v = "clamp(" + v + ", 0.0, 1.0)";
 		else if (!vertex) v = "clamp(" + v + ", -8.0, 8.0)";   // ps 1.x registers are fixed point
 		if (dst == "a0f")

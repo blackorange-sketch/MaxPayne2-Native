@@ -18,6 +18,7 @@
 #include "d3d8.h"
 #include "guest.h"
 #include "rt.h"
+#include "hotpaths.h"
 #include "skinning.h"
 
 using d3d8::st;
@@ -37,7 +38,7 @@ enum Hook
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
-	SKIN_SIMPLE = 51, SKIN_GENERAL = 52,
+	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56,
 	HOOK_COUNT = 64
 };
 
@@ -350,6 +351,12 @@ std::string guestFormat(uint32_t fmt, uint32_t args)
 // ---- entry points from the lifted code
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
+	if (id == MATERIAL_APPLY)
+	{
+		static const uint32_t fn = hookVa(MATERIAL_APPLY), rs = hookVa(SET_RENDER_STATE), ts = hookVa(SET_STAGE_STATE);
+		materialApplyHook(c, real, fn, rs, ts);
+		return;
+	}
 	if (id == GAME_ERROR)   // R_Exception::setError(this, format, ...)
 	{
 		static int n = 0;
@@ -503,6 +510,12 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 
 void mp2_mid(CPU* c, int id)
 {
+	if (id == SHADOW_TRIANGLES)
+	{
+		static const uint32_t va = hookVa(SHADOW_TRIANGLES);
+		shadowTrianglesHook(c, va);
+		return;
+	}
 	if (id == SKIN_SIMPLE || id == SKIN_GENERAL)
 	{
 		static const uint32_t va = hookVa(SKIN_GENERAL);
