@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 // KERNEL32 replacement: threads, synchronization, files, memory, time, misc.
 #include <atomic>

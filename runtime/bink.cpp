@@ -6,6 +6,7 @@
 // sound goes to the runtime's mixer (dsound_host.h).
 // Decoding: FFmpeg's Bink video / audio decoders and Bink demuxer (built for the APK in CI, MP2_FFMPEG). Without
 // them BinkOpen fails, which the driver handles as "no movie".
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
