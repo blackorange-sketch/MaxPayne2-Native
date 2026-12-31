@@ -1033,6 +1033,20 @@ static void dumpDraw(const DrawCall& d)
 		st.rs[RS_ALPHABLENDENABLE], st.rs[RS_SRCBLEND], st.rs[RS_DESTBLEND], st.rs[RS_ALPHATESTENABLE], st.rs[RS_ALPHAREF],
 		st.rs[RS_ZENABLE], st.rs[RS_ZFUNC], st.rs[RS_CULLMODE], st.rs[RS_TEXTUREFACTOR],
 		st.renderTarget && !st.renderTarget->isBackBuffer ? fmt("%ux%u", st.renderTarget->w, st.renderTarget->h).c_str() : "back", st.rs[RS_LIGHTING] ? " lit" : "");
+	if (st.rs[RS_LIGHTING])
+	{
+		static std::string before;
+		std::string now = fmt("    ambient %08x", st.rs[139]);
+		for (auto& [n, L] : st.lights)
+		{
+			if (!L.enabled) continue;
+			const float* f = (const float*)L.d;
+			now += fmt(" | light %u type %u diffuse %.3g %.3g %.3g ambient %.3g %.3g %.3g at %.4g %.4g %.4g dir %.2g %.2g %.2g range %.3g att %.3g %.3g %.3g", n, L.d[0], f[1], f[2], f[3], f[9], f[10], f[11],
+				f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[21], f[22], f[23]);
+		}
+		if (now != before) log("%s", now.c_str());
+		before = now;
+	}
 	if (t && !t->locked && t->data && t->size)
 	{
 		// what the font / texture holds: share of non-zero bytes, and for DXT3 the share of non-zero alpha
@@ -1100,7 +1114,7 @@ std::atomic<int> sheetRequest{0};         // taken by glb::present
 void requestTextureSheet(int number) { sheetRequest = number; }
 static std::atomic<int> dumpRequests{0};
 std::atomic<bool> gameplay{false};
-std::atomic<bool> watchFlashes{false};
+std::atomic<int> watchFlashes{0};
 void requestFrameDump() { dumpRequests++; }
 uint32_t frameNumber() { return (uint32_t)frames; }
 std::atomic<int> screenshotRequest{0};   // taken by glctx::present

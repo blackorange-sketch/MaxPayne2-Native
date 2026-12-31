@@ -38,7 +38,7 @@ enum Hook
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
-	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56, COAT = 57,
+	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56, COAT = 57, AIM = 58,
 	HOOK_COUNT = 64
 };
 
@@ -391,39 +391,72 @@ static void watchCrosshair(uint32_t self, bool on)
 // comes out, in full, to repeat the calculation with the original code. X_CharacterPonytail (thiscall, X_TimeUpdate&):
 // character, bones +4 +8, back +0Ch, reset +10h, time +14h, nodes +18h +24h +30h
 static uint32_t playerCharacter = 0;
+static void logRow(const char* what, uint32_t a, int n)
+{
+	std::string t;
+	char b[32];
+	for (int i = 0; i < n; i++) { snprintf(b, sizeof b, " %.7g", gf(a + (uint32_t)i * 4)); t += b; }
+	rt::log("coat: %s%s", what, t.c_str());
+}
+// the same moment for the aim and the coat: every two seconds while the player's crosshair shows
+static bool sampleNow(int which)
+{
+	static std::chrono::steady_clock::time_point last[2];
+	static int count[2];
+	auto now = std::chrono::steady_clock::now();
+	if (count[which] >= 20 || now - last[which] < std::chrono::seconds(2)) return false;
+	last[which] = now;
+	count[which]++;
+	return true;
+}
 static void coatHook(CPU* c, LiftedFn real)
 {
 	uint32_t o = c->r[ECX], time = g32(c->r[ESP] + 4);
-	static int samples = 0;
-	static std::chrono::steady_clock::time_point last;
-	auto now = std::chrono::steady_clock::now();
-	bool take = samples < 16 && playerCharacter && g32(o) == playerCharacter && g32(o + 4) && g32(o + 8) && g32(o + 12) && now - last > std::chrono::milliseconds(1500);
+	bool take = playerCharacter && g32(o) == playerCharacter && sampleNow(0);
 	if (!take) { real(c); return; }
-	last = now;
-	samples++;
-	auto row = [](const char* what, uint32_t a, int n) {
-		std::string t;
-		char b[32];
-		for (int i = 0; i < n; i++) { snprintf(b, sizeof b, " %.6g", gf(a + (uint32_t)i * 4)); t += b; }
-		rt::log("coat: %s%s", what, t.c_str());
-	};
 	uint32_t b1 = g32(o + 4), b2 = g32(o + 8), back = g32(o + 12);
-	row("nodes before", o + 0x14, 10);
-	row("bone 1 local", b1 + 0x38, 12);
-	row("bone 2 local", b2 + 0x38, 12);
-	row("clock", time, 8);
+	rt::log("coat: ---- character %08x, bones %08x %08x, back %08x, reset %u", g32(o), b1, b2, back, g8(o + 16));
+	if (!b1 || !b2 || !back) { real(c); return; }
+	logRow("nodes before", o + 0x14, 10);
+	logRow("bone 1 local", b1 + 0x38, 12);
+	logRow("bone 2 local", b2 + 0x38, 12);
+	logRow("clock", time, 8);
 	real(c);
-	row("nodes after", o + 0x14, 10);
-	row("bone 1 turned", b1 + 0x38, 12);
-	row("bone 2 turned", b2 + 0x38, 12);
-	if (uint32_t p = g32(b1 + 0x100)) row("parent of bone 1", p + 0x68, 12);
-	row("back", back + 0x68, 12);
-	row("character", hookVa(COAT) - 0xcd92e0 + 0xe080dc, 12);
+	logRow("nodes after", o + 0x14, 10);
+	logRow("bone 1 turned", b1 + 0x38, 12);
+	logRow("bone 2 turned", b2 + 0x38, 12);
+	logRow("back", back + 0x68, 12);
+	logRow("character", hookVa(COAT) - 0xcd92e0 + 0xe080dc, 12);
+	uint32_t p = b1;
+	for (int k = 0; k < 9 && (p = g32(p + 0x100)); k++)
+	{
+		std::string n = "parent " + std::to_string(k + 1) + (p == back ? " (back)" : "") + " local";
+		logRow(n.c_str(), p + 0x38, 12);
+		logRow("  world", p + 0x68, 12);
+	}
+}
+// X_AimSetup: turns the pivot bone (the back) towards the target
+static void aimHook(CPU* c, LiftedFn real)
+{
+	uint32_t o = c->r[ECX], esp = c->r[ESP];
+	if (!playerCharacter || g32(playerCharacter + 0x354) != o || !sampleNow(1)) { real(c); return; }
+	uint32_t a[8];
+	for (int i = 0; i < 8; i++) a[i] = g32(esp + 4 + (uint32_t)i * 4);
+	rt::log("coat: aim %08x args %08x %08x %08x %08x %08x %08x %08x %08x", o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+	logRow("aim numbers", esp + 4, 8);
+	for (int i = 1; i < 8; i++) if (a[i] > 0x100000 && a[i] < 0x3f000000) logRow(("aim vector " + std::to_string(i + 1)).c_str(), a[i], 3);
+	logRow("aim state", o + 4, 5);
+	real(c);
+	uint32_t bone = g32(o + 0x24);
+	logRow("aim turn", o + 0x28, 9);
+	if (bone) { logRow("aim bone world", bone + 0x68, 12); logRow("aim bone inverse", bone + 0x98, 9); logRow("aim bone local", bone + 0x38, 12); }
+	if (uint32_t hand = g32(o + 0x18)) logRow("hand", hand + 0x68, 12);
 }
 
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
 	if (id == COAT) { coatHook(c, real); return; }
+	if (id == AIM) { aimHook(c, real); return; }
 	if (id == MATERIAL_APPLY)
 	{
 		static const uint32_t fn = hookVa(MATERIAL_APPLY), rs = hookVa(SET_RENDER_STATE), ts = hookVa(SET_STAGE_STATE);
@@ -500,7 +533,7 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint64_t, uint32_t> last;
 		static int lines[8];
 		if (id == 44) watchCrosshair(self, r != 0);
-		if (id == 44 && r) { playerCharacter = g32(self + 0x84); d3d8::watchFlashes = true; }
+		if (id == 44 && r) { playerCharacter = self - 0x408; d3d8::watchFlashes = 8; }   // X_Character has its crosshair at +408h
 		if (id == 42 && r && arg == 0) clickAt = std::chrono::steady_clock::now();
 		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
 		auto it = last.find(key);

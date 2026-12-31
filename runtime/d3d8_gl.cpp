@@ -1384,7 +1384,7 @@ void draw(const DrawCall& d)
 
 static double swapMs = 0;   // time in glctx::present (blit + eglSwapBuffers) since the last fps line
 // how bright the picture is, a few frames late: a sudden jump (lightning, or something drawn wrong) is dumped, at most
-// three times, and once a calm frame to compare with
+// four times
 static void flashWatch()
 {
 	constexpr int W = 32, H = 16, RING = 4;
@@ -1393,7 +1393,9 @@ static void flashWatch()
 	static float usual = -1;
 	static int events = 0;
 	static auto quiet = std::chrono::steady_clock::now();
-	if (!watchFlashes || events >= 3 || !mainFbo) return;
+	if (events >= 4 || !mainFbo) return;
+	if (watchFlashes <= 0) { usual = -1; return; }   // only while the player plays: cuts and fades of scenes are none
+	watchFlashes--;
 	if (!tex)
 	{
 		quiet = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1423,14 +1425,15 @@ static void flashWatch()
 			glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
 			sum /= W * H;
 			auto now = std::chrono::steady_clock::now();
-			if (usual >= 0 && sum > usual * 1.35f + 6 && now > quiet)
+			if (usual >= 0 && sum > usual * 1.2f + 4 && now > quiet)
 			{
 				events++;
 				quiet = now + std::chrono::seconds(4);
 				log("flash %d: brightness %.1f after %.1f", events, sum, usual);
 				requestFrameDump();
-				requestScreenshot(30 + events);
+				requestScreenshot(40 + events);
 			}
+			if (usual < 0) quiet = std::max(quiet, now + std::chrono::milliseconds(1500));
 			usual = usual < 0 ? sum : usual + (sum - usual) * 0.05f;
 		}
 	}

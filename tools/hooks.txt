@@ -103,3 +103,4 @@
 
 # ---- diagnostics: the coat's two bones, moved after the animation (constructed by "Bip01 Ponytail1", "Bip01 Ponytail11")
 57 wrap X_GameObjectsMFC.dll "6A FF 68 ? ? ? ? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 10 01 00 00 56 8B F1 68 ? ? ? ? 8D 4C 24 58"
+58 wrap X_GameObjectsMFC.dll "83 EC 64 53 57 8B F9 8A 47 4C 84 C0 BB 00 00 80 3F"
