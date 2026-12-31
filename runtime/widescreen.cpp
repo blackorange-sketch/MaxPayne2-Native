@@ -39,7 +39,6 @@ enum Hook
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
 	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56,
-	AUTOAIM_RADIUS = 57, AUTOAIM_HEIGHT = 58,
 	HOOK_COUNT = 64
 };
 
@@ -132,6 +131,7 @@ void keepOriginal(uint32_t cam)
 // ---- game mode and cutscenes
 constexpr uint32_t GM_GLOBAL_CONFIG = 0x1220, GM_SNIPER = 0x1244, GM_HEIGHT = 0x1254;
 uint32_t gameMode = 0;
+uint32_t gameViewFrame = ~0u;   // the frame the game view was last drawn in
 bool gameViewRendered = false, overlayBorders = false;
 std::string modeName;
 
@@ -356,6 +356,8 @@ std::string guestFormat(uint32_t fmt, uint32_t args)
 // ---- entry points from the lifted code
 // a fight starts when the crosshair appears: shortly after, one frame is described in the log and pictures of the screen are
 // written next to it (diagnostics of the HUD and the crosshair)
+static std::chrono::steady_clock::time_point clickAt;   // the last click of the fire button the game took
+static int clickShots = 0;
 static void watchCrosshair(uint32_t self, bool on)
 {
 	using clk = std::chrono::steady_clock;
@@ -363,7 +365,7 @@ static void watchCrosshair(uint32_t self, bool on)
 	static bool was = false;
 	static int fights = 0, step = 0;
 	auto now = clk::now();
-	if (on && !was) { since = now; step = 0; fights++; }
+	if (on && !was) { since = now; step = 0; fights++; clickShots = 0; clickAt = {}; }
 	was = on;
 	if (!on || fights > 3) return;
 	double t = std::chrono::duration<double>(now - since).count();
@@ -372,25 +374,19 @@ static void watchCrosshair(uint32_t self, bool on)
 		step = 1;
 		rt::log("crosshair: at %.2f %.2f %.2f, distance %.2f, object %08x", gf(self + 0x8e), gf(self + 0x92), gf(self + 0x96), gf(self + 0x9c), g32(self + 0x88));
 		if (fights == 1) d3d8::requestFrameDump();
+		if (fights == 1) d3d8::requestTextureSheet(1);
 		d3d8::requestScreenshot(fights * 10 + 1);
 	}
 	else if (step == 1 && t > 1.2) { step = 2; d3d8::requestScreenshot(fights * 10 + 2); }
+	else if (clickAt != clk::time_point() && now - clickAt > std::chrono::milliseconds(60) && clickShots < 2)
+	{
+		clickAt = {};
+		d3d8::requestScreenshot(fights * 10 + 3 + clickShots++);   // does the click fire a shot?
+	}
 }
 
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
-	if (id == AUTOAIM_RADIUS || id == AUTOAIM_HEIGHT)
-	{
-		// the game's own auto-aim (shots near an enemy go to him) has a capsule sized for a mouse: wider for a touch screen
-		real(c);
-		double& v = c->st[c->top & 7];
-		static bool said[2];
-		bool h = id == AUTOAIM_HEIGHT;
-		double was = v;
-		v *= h ? 1.2 : 2.0;
-		if (!said[h]) { said[h] = true; rt::log("auto-aim: capsule %s multiplier %.2f -> %.2f", h ? "height" : "radius", was, v); }
-		return;
-	}
 	if (id == MATERIAL_APPLY)
 	{
 		static const uint32_t fn = hookVa(MATERIAL_APPLY), rs = hookVa(SET_RENDER_STATE), ts = hookVa(SET_STAGE_STATE);
@@ -467,6 +463,7 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint64_t, uint32_t> last;
 		static int lines[8];
 		if (id == 44) watchCrosshair(self, r != 0);
+		if (id == 42 && r && arg == 0) clickAt = std::chrono::steady_clock::now();
 		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
 		auto it = last.find(key);
 		if ((it == last.end() || it->second != r) && lines[id - DIAG_FIRST] < 150)
@@ -581,7 +578,7 @@ void mp2_mid(CPU* c, int id)
 		uint32_t scene = g32(o + 0xF4);
 		if (scene && originalCams.count(g32(scene + 0x44))) return;
 		bool full = gf(esp + 0x30) <= 0.5f && gf(esp + 0x1C) >= 639.5f && gf(esp + 0x2C) <= 0.5f && gf(esp + 0x20) >= 479.5f;
-		if ((o == fadeSprite && fadeSprite) || (full && gameViewRendered && !keepSprites.count(o) && !scopePieces.count(o)))
+		if ((o == fadeSprite && fadeSprite) || (full && gameViewRendered && gameViewFrame == d3d8::frameNumber() && !keepSprites.count(o) && !scopePieces.count(o)))
 		{
 			sf(esp + 0x30, gf(esp + 0x30) - S.extX); sf(esp + 0x1C, gf(esp + 0x1C) + S.extX);
 			sf(esp + 0x2C, gf(esp + 0x2C) - S.extY); sf(esp + 0x20, gf(esp + 0x20) + S.extY);
@@ -619,7 +616,7 @@ void mp2_mid(CPU* c, int id)
 		for (auto& k : known) if (x == k[0] && y == k[1] && z == k[2]) overlayBorders = true;
 		return;
 	}
-	case GAMEMODE_RENDER: gameMode = c->r[ESI]; gameViewRendered = true; refreshScreen(); updateBorders(gameMode); return;
+	case GAMEMODE_RENDER: gameMode = c->r[ESI]; gameViewRendered = true; gameViewFrame = d3d8::frameNumber(); refreshScreen(); updateBorders(gameMode); return;
 	case GAMEMODE_DTOR: if (c->r[ESI] == gameMode) gameMode = 0; return;
 	case HUD_FADE_LAYER: if (c->r[ECX]) fadeSprite = g32(c->r[ECX] + 0xAD); return;
 	case MODE_UPDATE:

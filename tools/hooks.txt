@@ -100,7 +100,3 @@
 54 mid  X_GameObjectsMFC.dll "8B 44 24 30 3B C7 74 06 8B 48 04 8B 2C A9 8B CB FF 15"
 55 addr e2_d3d8_driver_mfc.dll "8B 15 ? ? ? ? 53 8B 5C 24 0C 56 8B 32 33 C0 46 57 8B 7C 24 10 89 32 8D 34 7F"
 56 addr e2_d3d8_driver_mfc.dll "8B 15 ? ? ? ? 53 8B 5C 24 0C 55 8B 2A 56 33 C0 45 89 2A"
-
-# ---- the difficulty level's auto-aim capsule (a wider one for touch)
-57 wrap X_GameObjectsMFC.dll ?getAutoAimCapsuleRadiusMultiplier@X_DifficultyLevelContainer@@QBEMXZ
-58 wrap X_GameObjectsMFC.dll ?getAutoAimCapsuleHeightMultiplier@X_DifficultyLevelContainer@@QBEMXZ

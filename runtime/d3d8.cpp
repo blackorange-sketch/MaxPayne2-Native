@@ -1094,8 +1094,11 @@ void draw(const DrawCall& d)
 	if (dumpThis) dumpDraw(d);
 	backend::draw(d);
 }
+std::atomic<int> sheetRequest{0};         // taken by glb::present
+void requestTextureSheet(int number) { sheetRequest = number; }
 static std::atomic<int> dumpRequests{0};
 void requestFrameDump() { dumpRequests++; }
+uint32_t frameNumber() { return (uint32_t)frames; }
 std::atomic<int> screenshotRequest{0};   // taken by glctx::present
 void requestScreenshot(int number) { screenshotRequest = number; }
 void present()

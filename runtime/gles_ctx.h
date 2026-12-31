@@ -13,6 +13,7 @@ bool init();                                   // creates the context and makes 
 // shows the colour texture (w x h, drawn upside down: D3D's top row is row 0) letterboxed in the window, then
 // swaps; returns true when a window took it (the display paced the call)
 bool present(uint32_t tex, int w, int h);
+void savePng(const char* name, const uint8_t* rgb, int w, int h);   // into $MP2_SHOT_DIR
 bool hasExt(const char* name);
 bool hasWindow();
 void setWindow(ANativeWindow* w);              // JNI: surfaceCreated / surfaceChanged (null: surfaceDestroyed, waits)

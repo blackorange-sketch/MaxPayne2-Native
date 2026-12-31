@@ -1,5 +1,6 @@
 // Direct3D 8 for the game's render driver (d3d8.cpp): objects, recorded device state and the backend interface.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -112,6 +113,9 @@ uint32_t pitchOf(uint32_t fmt, uint32_t w);
 uint32_t levelSize(uint32_t fmt, uint32_t w, uint32_t h);
 void draw(const DrawCall& d);
 void present();
+uint32_t frameNumber();   // frames presented so far (game thread)
+extern std::atomic<int> sheetRequest;
+void requestTextureSheet(int number);   // $MP2_SHOT_DIR/textures<number>.png: what the next frame draws on the screen itself (HUD), colour and alpha side by side
 void requestScreenshot(int number);   // the next presented frame as $MP2_SHOT_DIR/shot<number>.png
 void requestFrameDump();   // describe the next frame draw by draw in the log
 

@@ -25,7 +25,17 @@ namespace d3d8 { extern std::atomic<int> screenshotRequest; }
 
 namespace glctx
 {
-// the texture at half size as a PNG (stored, not compressed: no zlib needed)
+static void writePng(const std::string& path, const std::vector<uint8_t>& raw, int ow, int oh);
+void savePng(const char* name, const uint8_t* rgb, int w, int h)
+{
+	const char* dir = getenv("MP2_SHOT_DIR");
+	if (!dir) return;
+	std::vector<uint8_t> raw;
+	raw.reserve((size_t)(w * 3 + 1) * h);
+	for (int y = 0; y < h; y++) { raw.push_back(0); raw.insert(raw.end(), rgb + (size_t)y * w * 3, rgb + (size_t)(y + 1) * w * 3); }
+	writePng(std::string(dir) + "/" + name, raw, w, h);
+}
+// the texture at half size
 static void screenshot(uint32_t tex, int w, int h)
 {
 	int number = d3d8::screenshotRequest.exchange(0);
@@ -55,6 +65,12 @@ static void screenshot(uint32_t tex, int w, int h)
 				raw.push_back((uint8_t)((a[0] + a[4] + a[(size_t)w * 4] + a[(size_t)w * 4 + 4] + 2) / 4));
 			}
 	}
+	writePng(std::string(dir) + "/shot" + std::to_string(number) + ".png", raw, ow, oh);
+}
+
+// stored, not compressed: no zlib needed; raw: every row with a leading 0 (no filter)
+static void writePng(const std::string& path, const std::vector<uint8_t>& raw, int ow, int oh)
+{
 	static uint32_t table[256];
 	if (!table[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t v = i; for (int k = 0; k < 8; k++) v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1; table[i] = v; }
 	std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
@@ -82,7 +98,6 @@ static void screenshot(uint32_t tex, int w, int h)
 	for (uint8_t v : raw) { a = (a + v) % 65521; b = (b + a) % 65521; }
 	be(z, b << 16 | a);
 	chunk("IHDR", hd); chunk("IDAT", z); chunk("IEND", {});
-	std::string path = std::string(dir) + "/shot" + std::to_string(number) + ".png";
 	FILE* f = fopen(path.c_str(), "wb");
 	if (f) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
 	rt::log("screenshot %s%s", path.c_str(), f ? "" : ": cannot be written");

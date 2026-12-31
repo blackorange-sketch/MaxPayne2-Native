@@ -1168,6 +1168,50 @@ void clear(uint32_t count, const uint32_t* rects, uint32_t flags, uint32_t color
 // the end of the frame). The touch controls switch to cursor mode while it is.
 std::atomic<bool> cursorShown{false};
 bool cursorThisFrame = false;
+// ---- a picture of the textures drawn on the screen itself during one frame (diagnostics of the HUD)
+struct SheetTex { GLuint id; uint32_t w, h, fmt; };
+static std::vector<SheetTex> sheet;
+static int sheetNumber = 0;
+static void textureSheet()
+{
+	constexpr int T = 384, COLS = 2, MAX = 6;   // a pair of tiles each: colour, alpha
+	static GLuint prog = 0;
+	if (!prog)
+	{
+		auto sh = [](GLenum type, const char* src) { GLuint s = glCreateShader(type); glShaderSource(s, 1, &src, nullptr); glCompileShader(s); return s; };
+		prog = glCreateProgram();
+		glAttachShader(prog, sh(GL_VERTEX_SHADER, "#version 300 es\nout vec2 u; void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1); u = vec2(p.x * 2.0, p.y); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }"));
+		glAttachShader(prog, sh(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float; uniform sampler2D t; in vec2 u; out vec4 o; void main() { vec4 c = texture(t, vec2(fract(u.x), u.y)); o = vec4(u.x < 1.0 ? c.rgb : c.aaa, 1.0); }"));
+		glLinkProgram(prog);
+	}
+	int n = std::min((int)sheet.size(), MAX), w = T * 2 * COLS, h = T * ((n + COLS - 1) / COLS);
+	if (!n) return;
+	GLuint tex = 0, fb = 0, va = 0;
+	glActiveTexture(GL_TEXTURE0);
+	glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+	glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	glGenVertexArrays(1, &va); glBindVertexArray(va);
+	glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glUseProgram(prog);
+	glBindSampler(0, 0);
+	for (int i = 0; i < n; i++)
+	{
+		glViewport(i % COLS * T * 2, i / COLS * T, T * 2, T);
+		glBindTexture(GL_TEXTURE_2D, sheet[i].id);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		log("textures%d.png, %d: %ux%u f%u", sheetNumber, i + 1, sheet[i].w, sheet[i].h, sheet[i].fmt);
+	}
+	std::vector<uint8_t> px((size_t)w * h * 4), rgb((size_t)w * h * 3);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+	for (size_t i = 0; i < (size_t)w * h; i++) memcpy(&rgb[i * 3], &px[i * 4], 3);
+	glctx::savePng(("textures" + std::to_string(sheetNumber) + ".png").c_str(), rgb.data(), w, h);
+	glDeleteFramebuffers(1, &fb); glDeleteTextures(1, &tex); glDeleteVertexArrays(1, &va);
+}
+
 void draw(const DrawCall& d)
 {
 	if (d.prim == 4 && d.count == 2 && st.vs == 0x142 && rs(RS_ALPHABLENDENABLE))
@@ -1206,6 +1250,12 @@ void draw(const DrawCall& d)
 		if (!g) continue;
 		sh::bindTex(i, g->target, g->id);
 		sh::sampler(i, samplerFor(i, g));
+		if (sheetNumber && i == 0 && g->target == GL_TEXTURE_2D && st.tex[0]->w >= 256 && (!st.renderTarget || st.renderTarget->isBackBuffer))
+		{
+			bool have = false;
+			for (auto& t : sheet) have = have || t.id == g->id;
+			if (!have) sheet.push_back({g->id, st.tex[0]->w, st.tex[0]->h, st.tex[0]->fmt});
+		}
 		static const char* const sn[8] = {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"};   // loc() keys by address
 		p->u1i(p->loc(sn[i]), i);
 	}
@@ -1366,6 +1416,8 @@ void present()
 	static auto last = std::chrono::steady_clock::now();
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
 	auto sw0 = std::chrono::steady_clock::now();
+	if (sheetNumber) { textureSheet(); sheet.clear(); sheetNumber = 0; }
+	else if (int k = sheetRequest.exchange(0)) sheetNumber = k;   // the next frame is collected
 	bool shown = glctx::present(mainColor, mainW, mainH);
 	swapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sw0).count();
 	sh::reset();   // the blit used its own program, buffers and state
