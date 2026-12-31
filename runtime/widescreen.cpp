@@ -573,6 +573,13 @@ void mp2_mid(CPU* c, int id)
 		// the HUD fade layer, and over a rendered game view (not menus or loading screens, whose pictures would stretch) any sprite covering the whole 640x480 screen (tints, overlays of
 		// scenes, like the hospital dream's), cover the whole widescreen; the sniper scope's own window stays
 		uint32_t o = c->r[ESI];
+		// not when the sprite fills something else than the screen: a render target of another size (the shadow map copy of
+		// dynamic shadows: widened, shadows were stretched 1.67 times to both sides) or the view of a camera that keeps
+		// the original projection. P_Sprite+0F4h: its scene, +44h: the scene's camera
+		Obj* rt = st.renderTarget;
+		if (rt && !rt->isBackBuffer && (rt->w != st.backW || rt->h != st.backH)) return;
+		uint32_t scene = g32(o + 0xF4);
+		if (scene && originalCams.count(g32(scene + 0x44))) return;
 		bool full = gf(esp + 0x30) <= 0.5f && gf(esp + 0x1C) >= 639.5f && gf(esp + 0x2C) <= 0.5f && gf(esp + 0x20) >= 479.5f;
 		if ((o == fadeSprite && fadeSprite) || (full && gameViewRendered && !keepSprites.count(o) && !scopePieces.count(o)))
 		{
