@@ -53,7 +53,7 @@ public class TouchControls extends View {
         buttons.add(new Btn("FIRE", MOUSE, 0.86f, 0.70f, 0.115f));
         buttons.add(new Btn("BT", MOUSE + 1, 0.72f, 0.82f, 0.075f));
         buttons.add(new Btn("DODGE", DIK_LSHIFT, 0.95f, 0.47f, 0.07f));
-        buttons.add(new Btn("JUMP", DIK_SPACE, 0.95f, 0.88f, 0.07f));
+        buttons.add(new Btn("JUMP", DIK_SPACE, 0.80f, 0.92f, 0.07f));
         buttons.add(new Btn("CROUCH", DIK_C, 0.81f, 0.43f, 0.06f));
         buttons.add(new Btn("RELOAD", DIK_R, 0.68f, 0.60f, 0.06f));
         buttons.add(new Btn("USE", DIK_E, 0.69f, 0.37f, 0.06f));

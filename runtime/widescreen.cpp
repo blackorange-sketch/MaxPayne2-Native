@@ -38,7 +38,7 @@ enum Hook
 	HUD_FADE_LAYER = 34, MODE_UPDATE = 35, MODE_RENDER = 36, LOADING_BARS = 37, MOVIE_RECT = 38,
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
-	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56,
+	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56, COAT = 57,
 	HOOK_COUNT = 64
 };
 
@@ -251,6 +251,8 @@ void runMoved(CPU* c, LiftedFn real, uint32_t o, uint32_t field)
 	float off = hudOffsetOf(o);
 	if (off == 0) { real(c); return; }
 	float x = gf(o + field);
+	// and the crosshair among the active weapons' sprites: it belongs to the middle
+	if (off > 0 && fabsf(x - 320) < 40) { real(c); return; }
 	// the original game has health and bullet time at the left; mods (Payne Evolution) move them to the right half
 	if (off < 0 && x > 400) off = -off;
 	sf(o + field, x + off);
@@ -358,24 +360,6 @@ std::string guestFormat(uint32_t fmt, uint32_t args)
 // written next to it (diagnostics of the HUD and the crosshair)
 static std::chrono::steady_clock::time_point clickAt;   // the last click of the fire button the game took
 static int clickShots = 0;
-// The crosshair is a small 3D object, scaled by distance / ScreenSizeDistance (globalconfig.txt) to keep its size on the
-// screen; X_Math's inverse gives 0 for 0, so a ScreenSizeDistance of 0 (or a transform that came out empty) draws it as a
-// single point: nothing to see. Then it gets the usual size. X_Crosshair: +08h rotation, +9Ch distance, +A4h attributes
-static void sizeCrosshair(uint32_t self, uint32_t obj)
-{
-	constexpr float USUAL = 7.0f;       // about 10 of the screen's 640 units
-	uint32_t m = obj + 0x38, attr = g32(self + 0xA4);
-	float dist = gf(self + 0x9C), biggest = 0, turn = 0;
-	for (uint32_t k = 0; k < 9; k++) { biggest = std::max(biggest, fabsf(gf(m + k * 4))); turn = std::max(turn, fabsf(gf(self + 8 + k * 4))); }
-	static float said = -1;
-	if (said != biggest && (said < 0 || (said == 0) != (biggest == 0)))
-	{
-		said = biggest;
-		rt::log("crosshair: largest matrix element %g, rotation %g, distance %g, ScreenSizeDistance %g, CastLength %g", biggest, turn, dist, attr ? gf(attr + 0x58) : -1.0f, attr ? gf(attr + 0x54) : -1.0f);
-	}
-	if (biggest > 1e-5f || turn < 1e-3f || !(dist > 0)) return;
-	for (uint32_t k = 0; k < 9; k++) sf(m + k * 4, gf(self + 8 + k * 4) * dist / USUAL);
-}
 static void watchCrosshair(uint32_t self, bool on)
 {
 	using clk = std::chrono::steady_clock;
@@ -403,8 +387,43 @@ static void watchCrosshair(uint32_t self, bool on)
 	}
 }
 
+// Diagnostics of the coat: a chain of two bones ("Ponytail") the game moves after the animation. What goes in and what
+// comes out, in full, to repeat the calculation with the original code. X_CharacterPonytail (thiscall, X_TimeUpdate&):
+// character, bones +4 +8, back +0Ch, reset +10h, time +14h, nodes +18h +24h +30h
+static uint32_t playerCharacter = 0;
+static void coatHook(CPU* c, LiftedFn real)
+{
+	uint32_t o = c->r[ECX], time = g32(c->r[ESP] + 4);
+	static int samples = 0;
+	static std::chrono::steady_clock::time_point last;
+	auto now = std::chrono::steady_clock::now();
+	bool take = samples < 16 && playerCharacter && g32(o) == playerCharacter && g32(o + 4) && g32(o + 8) && g32(o + 12) && now - last > std::chrono::milliseconds(1500);
+	if (!take) { real(c); return; }
+	last = now;
+	samples++;
+	auto row = [](const char* what, uint32_t a, int n) {
+		std::string t;
+		char b[32];
+		for (int i = 0; i < n; i++) { snprintf(b, sizeof b, " %.6g", gf(a + (uint32_t)i * 4)); t += b; }
+		rt::log("coat: %s%s", what, t.c_str());
+	};
+	uint32_t b1 = g32(o + 4), b2 = g32(o + 8), back = g32(o + 12);
+	row("nodes before", o + 0x14, 10);
+	row("bone 1 local", b1 + 0x38, 12);
+	row("bone 2 local", b2 + 0x38, 12);
+	row("clock", time, 8);
+	real(c);
+	row("nodes after", o + 0x14, 10);
+	row("bone 1 turned", b1 + 0x38, 12);
+	row("bone 2 turned", b2 + 0x38, 12);
+	if (uint32_t p = g32(b1 + 0x100)) row("parent of bone 1", p + 0x68, 12);
+	row("back", back + 0x68, 12);
+	row("character", hookVa(COAT) - 0xcd92e0 + 0xe080dc, 12);
+}
+
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
+	if (id == COAT) { coatHook(c, real); return; }
 	if (id == MATERIAL_APPLY)
 	{
 		static const uint32_t fn = hookVa(MATERIAL_APPLY), rs = hookVa(SET_RENDER_STATE), ts = hookVa(SET_STAGE_STATE);
@@ -481,7 +500,7 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint64_t, uint32_t> last;
 		static int lines[8];
 		if (id == 44) watchCrosshair(self, r != 0);
-		if (id == 44 && c->r[EAX]) sizeCrosshair(self, c->r[EAX]);
+		if (id == 44 && r) { playerCharacter = g32(self + 0x84); d3d8::watchFlashes = true; }
 		if (id == 42 && r && arg == 0) clickAt = std::chrono::steady_clock::now();
 		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
 		auto it = last.find(key);
@@ -647,6 +666,7 @@ void mp2_mid(CPU* c, int id)
 			prev = active;
 			std::string cn = className(active);
 			modeName = cn == ".?AVMP_GameMode@@" ? "game" : cn == ".?AVMP_MenuMode@@" ? "menu" : cn == ".?AVMP_GraphicNovelMode@@" ? "graphicnovel" : cn;
+			d3d8::gameplay = modeName == "game";
 			rt::log("widescreen: mode %s, HUD elements at the edges %zu", modeName.c_str(), elements.size());
 		}
 		uint32_t ref = hookVa(CAMERA_PATH_RUNNING_REF);

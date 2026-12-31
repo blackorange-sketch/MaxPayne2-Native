@@ -116,6 +116,8 @@ void present();
 uint32_t frameNumber();   // frames presented so far (game thread)
 extern std::atomic<int> sheetRequest;
 void requestTextureSheet(int number);   // $MP2_SHOT_DIR/textures<number>.png: what the next frame draws on the screen itself (HUD), colour and alpha side by side
+extern std::atomic<bool> gameplay;   // the game itself is running, not a menu: a cursor-like sprite is no cursor then
+extern std::atomic<bool> watchFlashes;   // look for sudden bright frames: each is dumped and stored as shot31.png, 32, 33
 void requestScreenshot(int number);   // the next presented frame as $MP2_SHOT_DIR/shot<number>.png
 void requestFrameDump();   // describe the next frame draw by draw in the log
 

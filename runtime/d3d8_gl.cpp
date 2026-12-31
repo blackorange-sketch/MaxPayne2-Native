@@ -1383,9 +1383,64 @@ void draw(const DrawCall& d)
 }
 
 static double swapMs = 0;   // time in glctx::present (blit + eglSwapBuffers) since the last fps line
+// how bright the picture is, a few frames late: a sudden jump (lightning, or something drawn wrong) is dumped, at most
+// three times, and once a calm frame to compare with
+static void flashWatch()
+{
+	constexpr int W = 32, H = 16, RING = 4;
+	static GLuint tex = 0, fb = 0, pbo[RING] = {};
+	static uint32_t n = 0;
+	static float usual = -1;
+	static int events = 0;
+	static auto quiet = std::chrono::steady_clock::now();
+	if (!watchFlashes || events >= 3 || !mainFbo) return;
+	if (!tex)
+	{
+		quiet = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+		glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+		glGenBuffers(RING, pbo);
+		for (GLuint b : pbo) { glBindBuffer(GL_PIXEL_PACK_BUFFER, b); glBufferData(GL_PIXEL_PACK_BUFFER, W * H * 4, nullptr, GL_STREAM_READ); }
+	}
+	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+	glBlitFramebuffer(0, 0, mainW, mainH, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[n % RING]);
+	glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	n++;
+	if (n >= RING)
+	{
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[n % RING]);   // the oldest
+		if (auto* p = (const uint8_t*)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, W * H * 4, GL_MAP_READ_BIT))
+		{
+			float sum = 0;
+			for (int i = 0; i < W * H; i++) sum += p[i * 4] * 0.3f + p[i * 4 + 1] * 0.59f + p[i * 4 + 2] * 0.11f;
+			glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+			sum /= W * H;
+			auto now = std::chrono::steady_clock::now();
+			if (usual >= 0 && sum > usual * 1.35f + 6 && now > quiet)
+			{
+				events++;
+				quiet = now + std::chrono::seconds(4);
+				log("flash %d: brightness %.1f after %.1f", events, sum, usual);
+				requestFrameDump();
+				requestScreenshot(30 + events);
+			}
+			usual = usual < 0 ? sum : usual + (sum - usual) * 0.05f;
+		}
+	}
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 void present()
 {
-	cursorShown = cursorThisFrame;
+	cursorShown = cursorThisFrame && !gameplay;
 	cursorThisFrame = false;
 	if (!ready) return;
 	{
@@ -1418,6 +1473,7 @@ void present()
 	auto sw0 = std::chrono::steady_clock::now();
 	if (sheetNumber) { textureSheet(); sheet.clear(); sheetNumber = 0; }
 	else if (int k = sheetRequest.exchange(0)) sheetNumber = k;   // the next frame is collected
+	flashWatch();
 	bool shown = glctx::present(mainColor, mainW, mainH);
 	swapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sw0).count();
 	sh::reset();   // the blit used its own program, buffers and state

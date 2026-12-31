@@ -1099,6 +1099,8 @@ void draw(const DrawCall& d)
 std::atomic<int> sheetRequest{0};         // taken by glb::present
 void requestTextureSheet(int number) { sheetRequest = number; }
 static std::atomic<int> dumpRequests{0};
+std::atomic<bool> gameplay{false};
+std::atomic<bool> watchFlashes{false};
 void requestFrameDump() { dumpRequests++; }
 uint32_t frameNumber() { return (uint32_t)frames; }
 std::atomic<int> screenshotRequest{0};   // taken by glctx::present
