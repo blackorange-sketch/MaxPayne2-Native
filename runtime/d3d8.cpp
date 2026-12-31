@@ -1096,6 +1096,8 @@ void draw(const DrawCall& d)
 }
 static std::atomic<int> dumpRequests{0};
 void requestFrameDump() { dumpRequests++; }
+std::atomic<int> screenshotRequest{0};   // taken by glctx::present
+void requestScreenshot(int number) { screenshotRequest = number; }
 void present()
 {
 	frames++;

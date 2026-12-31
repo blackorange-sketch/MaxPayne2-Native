@@ -21,8 +21,73 @@
 
 #include "rt.h"
 
+namespace d3d8 { extern std::atomic<int> screenshotRequest; }
+
 namespace glctx
 {
+// the texture at half size as a PNG (stored, not compressed: no zlib needed)
+static void screenshot(uint32_t tex, int w, int h)
+{
+	int number = d3d8::screenshotRequest.exchange(0);
+	const char* dir = getenv("MP2_SHOT_DIR");
+	if (!number || !dir) return;
+	std::vector<uint8_t> px((size_t)w * h * 4);
+	GLuint fb = 0;
+	glGenFramebuffers(1, &fb);
+	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glDeleteFramebuffers(1, &fb);
+
+	int ow = w / 2, oh = h / 2;
+	std::vector<uint8_t> raw;
+	raw.reserve((size_t)(ow * 3 + 1) * oh);
+	for (int y = 0; y < oh; y++)   // row 0 is the top of the picture
+	{
+		raw.push_back(0);
+		for (int x = 0; x < ow; x++)
+			for (int k = 0; k < 3; k++)
+			{
+				const uint8_t* a = &px[((size_t)(y * 2) * w + x * 2) * 4 + k];
+				raw.push_back((uint8_t)((a[0] + a[4] + a[(size_t)w * 4] + a[(size_t)w * 4 + 4] + 2) / 4));
+			}
+	}
+	static uint32_t table[256];
+	if (!table[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t v = i; for (int k = 0; k < 8; k++) v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1; table[i] = v; }
+	std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+	auto be = [](std::vector<uint8_t>& o, uint32_t v) { for (int s = 24; s >= 0; s -= 8) o.push_back((uint8_t)(v >> s)); };
+	auto chunk = [&](const char* type, const std::vector<uint8_t>& d) {
+		be(out, (uint32_t)d.size());
+		size_t at = out.size();
+		out.insert(out.end(), type, type + 4);
+		out.insert(out.end(), d.begin(), d.end());
+		uint32_t crc = ~0u;
+		for (size_t i = at; i < out.size(); i++) crc = table[(crc ^ out[i]) & 255] ^ (crc >> 8);
+		be(out, ~crc);
+	};
+	std::vector<uint8_t> hd, z = {0x78, 0x01};
+	be(hd, (uint32_t)ow); be(hd, (uint32_t)oh);
+	for (uint8_t v : {8, 2, 0, 0, 0}) hd.push_back(v);
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < raw.size(); i += 65535)
+	{
+		size_t n = std::min<size_t>(65535, raw.size() - i);
+		z.push_back(i + n == raw.size());
+		z.push_back((uint8_t)n); z.push_back((uint8_t)(n >> 8)); z.push_back((uint8_t)~n); z.push_back((uint8_t)(~n >> 8));
+		z.insert(z.end(), raw.begin() + (long)i, raw.begin() + (long)(i + n));
+	}
+	for (uint8_t v : raw) { a = (a + v) % 65521; b = (b + a) % 65521; }
+	be(z, b << 16 | a);
+	chunk("IHDR", hd); chunk("IDAT", z); chunk("IEND", {});
+	std::string path = std::string(dir) + "/shot" + std::to_string(number) + ".png";
+	FILE* f = fopen(path.c_str(), "wb");
+	if (f) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
+	rt::log("screenshot %s%s", path.c_str(), f ? "" : ": cannot be written");
+}
+
 namespace
 {
 EGLDisplay dpy = EGL_NO_DISPLAY;
@@ -267,6 +332,7 @@ bool present(uint32_t tex, int w, int h)
 {
 	if (ctx == EGL_NO_CONTEXT) return false;
 	takeWindow();
+	if (d3d8::screenshotRequest.load()) screenshot(tex, w, h);
 	if (surf == EGL_NO_SURFACE) { dump(w, h); return false; }
 	EGLint sw = 0, sh = 0;
 	eglQuerySurface(dpy, surf, EGL_WIDTH, &sw);

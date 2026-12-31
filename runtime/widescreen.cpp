@@ -39,6 +39,7 @@ enum Hook
 	GAME_ERROR = 39, GAME_VERBOSE = 40,
 	DIAG_FIRST = 41, DIAG_LAST = 45, DIAG_COLOR_BITMAP = 46, DIAG_COLOR_TEXT = 47, MSG_PARSE = 48, MSG_WARNING = 49, MSG_PARSE_STRING = 50,
 	SKIN_SIMPLE = 51, SKIN_GENERAL = 52, MATERIAL_APPLY = 53, SHADOW_TRIANGLES = 54, SET_RENDER_STATE = 55, SET_STAGE_STATE = 56,
+	AUTOAIM_RADIUS = 57, AUTOAIM_HEIGHT = 58,
 	HOOK_COUNT = 64
 };
 
@@ -197,6 +198,7 @@ const std::pair<const char*, float> kAnchors[] = {
 constexpr uint32_t SPR_W = 0x15C, SPR_H = 0x160, SPR_REF = 0x178, SPR_UV = 0x17C, SPR_X = 0x1A0, SPR_Y = 0x1A4, TEXT_X = 0x190;
 uint32_t hudScript = 0;                          // the R_Script reading hud.txt, while it exists
 std::unordered_map<uint32_t, float> elements;    // P_Sprite / P_Text -> edge
+std::unordered_map<uint32_t, std::string> hudNames;   // P_Sprite / P_Text -> its block in hud.txt (for the log)
 uint32_t fadeSprite = 0;                         // MP_HUDMode's fade layer
 // sniper scope: the overlay's SpriteWindow gets two more pieces covering the screen beyond it
 constexpr uint32_t PIECES = 3;
@@ -227,6 +229,7 @@ void registerObj(uint32_t o)
 {
 	if (!hudScript) return;
 	std::string p = scriptPath();
+	hudNames[o] = p;
 	if (isSame(p, "Weapons/Overlay/SpriteWindow"))
 	{
 		if (scopePiece) scopePieces[o] = scopePiece; else keepSprites.insert(o);
@@ -234,7 +237,7 @@ void registerObj(uint32_t o)
 	}
 	for (auto& [b, d] : kAnchors) if (isIn(p, b)) { elements[o] = d; return; }
 }
-void unregisterObj(uint32_t o) { elements.erase(o); scopePieces.erase(o); keepSprites.erase(o); }
+void unregisterObj(uint32_t o) { elements.erase(o); scopePieces.erase(o); keepSprites.erase(o); hudNames.erase(o); }
 float hudOffsetOf(uint32_t o)
 {
 	if (elements.empty() || S.hudOffset == 0 || (sniperScopeOn() && !scopeFilled())) return 0;
@@ -248,6 +251,8 @@ void runMoved(CPU* c, LiftedFn real, uint32_t o, uint32_t field)
 	float off = hudOffsetOf(o);
 	if (off == 0) { real(c); return; }
 	float x = gf(o + field);
+	// the original game has health and bullet time at the left; mods (Payne Evolution) move them to the right half
+	if (off < 0 && x > 400) off = -off;
 	sf(o + field, x + off);
 	real(c);
 	sf(o + field, x);
@@ -349,8 +354,43 @@ std::string guestFormat(uint32_t fmt, uint32_t args)
 }
 
 // ---- entry points from the lifted code
+// a fight starts when the crosshair appears: shortly after, one frame is described in the log and pictures of the screen are
+// written next to it (diagnostics of the HUD and the crosshair)
+static void watchCrosshair(uint32_t self, bool on)
+{
+	using clk = std::chrono::steady_clock;
+	static clk::time_point since;
+	static bool was = false;
+	static int fights = 0, step = 0;
+	auto now = clk::now();
+	if (on && !was) { since = now; step = 0; fights++; }
+	was = on;
+	if (!on || fights > 3) return;
+	double t = std::chrono::duration<double>(now - since).count();
+	if (step == 0 && t > 0.4)
+	{
+		step = 1;
+		rt::log("crosshair: at %.2f %.2f %.2f, distance %.2f, object %08x", gf(self + 0x8e), gf(self + 0x92), gf(self + 0x96), gf(self + 0x9c), g32(self + 0x88));
+		if (fights == 1) d3d8::requestFrameDump();
+		d3d8::requestScreenshot(fights * 10 + 1);
+	}
+	else if (step == 1 && t > 1.2) { step = 2; d3d8::requestScreenshot(fights * 10 + 2); }
+}
+
 void mp2_wrap(CPU* c, int id, LiftedFn real)
 {
+	if (id == AUTOAIM_RADIUS || id == AUTOAIM_HEIGHT)
+	{
+		// the game's own auto-aim (shots near an enemy go to him) has a capsule sized for a mouse: wider for a touch screen
+		real(c);
+		double& v = c->st[c->top & 7];
+		static bool said[2];
+		bool h = id == AUTOAIM_HEIGHT;
+		double was = v;
+		v *= h ? 1.2 : 2.0;
+		if (!said[h]) { said[h] = true; rt::log("auto-aim: capsule %s multiplier %.2f -> %.2f", h ? "height" : "radius", was, v); }
+		return;
+	}
 	if (id == MATERIAL_APPLY)
 	{
 		static const uint32_t fn = hookVa(MATERIAL_APPLY), rs = hookVa(SET_RENDER_STATE), ts = hookVa(SET_STAGE_STATE);
@@ -405,7 +445,11 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		{
 			lines++;
 			lastA[self] = a;
-			rt::log("diag: %s setColor(%08x) %.3f %.3f %.3f a %.3f", id == DIAG_COLOR_TEXT ? "text" : "sprite", self, r, g, b, a);
+			auto nm = hudNames.end();
+			for (auto i = hudNames.begin(); i != hudNames.end(); ++i)   // self may be a base inside the object
+				if (self >= i->first && self - i->first < 0x200 && (nm == hudNames.end() || i->first > nm->first)) nm = i;
+			rt::log("diag: %s %s(%08x) colour %.0f %.0f %.0f a %.0f, x %.0f", id == DIAG_COLOR_TEXT ? "text" : "sprite", nm == hudNames.end() ? "?" : nm->second.c_str(), self, r, g, b, a,
+				gf((nm == hudNames.end() ? self : nm->first) + (id == DIAG_COLOR_TEXT ? TEXT_X : SPR_X)));
 		}
 		real(c);
 		return;
@@ -422,15 +466,13 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		else r = r != 0;
 		static std::unordered_map<uint64_t, uint32_t> last;
 		static int lines[8];
+		if (id == 44) watchCrosshair(self, r != 0);
 		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
 		auto it = last.find(key);
 		if ((it == last.end() || it->second != r) && lines[id - DIAG_FIRST] < 150)
 		{
 			last[key] = r;
 			lines[id - DIAG_FIRST]++;
-			// the crosshair appeared (weapon raised, HUD on): describe the next frames draw by draw
-			static int dumps = 0;
-			if (id == 44 && r && dumps < 2) { dumps++; d3d8::requestFrameDump(); }
 			if (hasArg) rt::log("diag: %s(%08x, %u) -> %u", names[id - DIAG_FIRST], self, arg, r);
 			else rt::log("diag: %s(%08x) -> %u", names[id - DIAG_FIRST], self, r);
 		}

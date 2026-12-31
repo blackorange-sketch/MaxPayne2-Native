@@ -143,6 +143,11 @@ public class GameActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // the whole screen, the strip beside the camera cutout included
+        WindowManager.LayoutParams wlp = getWindow().getAttributes();
+        wlp.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().setAttributes(wlp);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -186,6 +191,7 @@ public class GameActivity extends Activity {
         int rw = bars ? h * 4 / 3 : w;
         if (scale > 0) nativeSettings((rw * scale / 100) & ~7, (h * scale / 100) & ~7, ws);
         else nativeSettings(bars ? 1440 : (ws == 2 ? (1080 * w / h) & ~7 : 1920), 1080, ws);
+        try { android.system.Os.setenv("MP2_SHOT_DIR", out.getAbsolutePath(), true); } catch (Exception ignored) { }
         nativeStart(game, getFilesDir().getAbsolutePath() + "/data", logFile.getAbsolutePath(), w, h, BuildConfig.BUILD_ID);
         handler.post(padTick);
         handler.postDelayed(modeTick, 1000);
