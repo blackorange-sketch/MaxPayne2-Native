@@ -576,7 +576,7 @@ void mp2_mid(CPU* c, int id)
 		// not when the sprite fills something else than the screen: a render target of another size (the shadow map copy of
 		// dynamic shadows: widened, shadows were stretched 1.67 times to both sides) or the view of a camera that keeps
 		// the original projection. P_Sprite+0F4h: its scene, +44h: the scene's camera
-		Obj* rt = st.renderTarget;
+		d3d8::Obj* rt = st.renderTarget;
 		if (rt && !rt->isBackBuffer && (rt->w != st.backW || rt->h != st.backH)) return;
 		uint32_t scene = g32(o + 0xF4);
 		if (scene && originalCams.count(g32(scene + 0x44))) return;
