@@ -401,7 +401,9 @@ static void fillCaps(uint32_t p)
 	u(9, 0x0007f1b1);            // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ANISOTROPY, WFOG, ZFOG, COLORPERSPECTIVE
 	u(10, 0xff); u(11, 0x1fff); u(12, 0x1fff); u(13, 0xff);   // Z / blend / alpha compare caps
 	u(14, 0x0001c1a8);           // ShadeCaps
-	u(15, 0x0000ece5);           // TextureCaps: PERSPECTIVE, ALPHA, PROJECTED, CUBEMAP, MIPMAP, MIPCUBEMAP, VOLUME...
+	// TextureCaps: PERSPECTIVE, ALPHA, PROJECTED, CUBEMAP, MIPMAP, MIPCUBEMAP, VOLUME... Not 0x20 (SQUAREONLY): with it D3DX
+	// made every texture square, a 512x2048 page of the HUD lost all but its first quarter
+	u(15, 0x0000ecc5);
 	u(16, 0x03030700); u(17, 0x03030700); u(18, 0x03030700);   // filter caps
 	u(19, 0x3f); u(20, 0x3f);    // address caps
 	u(21, 0x1f);                 // LineCaps

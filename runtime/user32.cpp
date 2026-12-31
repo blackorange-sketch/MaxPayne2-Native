@@ -647,6 +647,12 @@ static void storeMsg(uint32_t p, const Msg& m)
 	lastMsgTime = m.time;
 	lastMsgPos = (uint32_t)(cursorX & 0xffff) | (uint32_t)(cursorY & 0xffff) << 16;
 }
+// WH_KEYBOARD hooks see every key message taken from the queue: the game's own keyboard buffer (Esc in the game, menus) is
+// filled by one
+static void keyboardHook(const Msg& m)
+{
+	if (m.msg == 0x0100 || m.msg == 0x0101 || m.msg == 0x0104 || m.msg == 0x0105) callHook(2, 0, m.w, m.l);
+}
 IMP_STD(U, PeekMessageA, 5)
 {
 	Msg m;
@@ -654,6 +660,7 @@ IMP_STD(U, PeekMessageA, 5)
 	{ std::unique_lock<std::recursive_mutex> g(mu); got = takeMessage(m, ARG(1), ARG(2), ARG(3), (ARG(4) & 1) != 0); }
 	if (!got) { std::this_thread::yield(); SET(0); return; }
 	storeMsg(ARG(0), m);
+	if (ARG(4) & 1) keyboardHook(m);
 	SET(1);
 }
 IMP_STD(U, GetMessageA, 4)
@@ -668,6 +675,7 @@ IMP_STD(U, GetMessageA, 4)
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
 	storeMsg(ARG(0), m);
+	keyboardHook(m);
 	SET(m.msg == 0x0012 ? 0 : 1);
 }
 IMP_STD(U, WaitMessage, 0) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); SET(1); }
@@ -1167,7 +1175,7 @@ IMP_STD(U, ToAscii, 5)
 	uint32_t vk = ARG(0);
 	char ch = 0;
 	if (vk >= 'A' && vk <= 'Z') ch = (char)(user32::keyState[0x10] ? vk : vk + 32);
-	else if ((vk >= '0' && vk <= '9') || vk == ' ') ch = (char)vk;
+	else if ((vk >= '0' && vk <= '9') || vk == ' ' || vk == 0x1b || vk == 0x0d || vk == 0x08 || vk == 0x09) ch = (char)vk;
 	if (!ch) { SET(0); return; }
 	guest::store<uint16_t>(ARG(3), (uint8_t)ch);
 	SET(1);

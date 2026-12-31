@@ -186,6 +186,9 @@ void dispatch(CPU* c)
 		uint32_t prop = ARG(1);
 		if (prop == 1) { guest::store<uint32_t>(ARG(2) + 16, d.bufferSize); SET(DI_OK); return; }
 		if (prop == 2 /*AXISMODE*/) { guest::store<uint32_t>(ARG(2) + 16, 1 /*REL*/); SET(DI_OK); return; }
+		// GRANULARITY: the wheel counts in steps of 120. The game divides by it: without an answer 0 / 0 became an endless
+		// turn of the wheel, "next weapon" in every frame, so the weapon menu never closed and FIRE only confirmed a choice in it
+		if (prop == 3) { guest::store<uint32_t>(ARG(2) + 16, d.mouse && guest::load<uint32_t>(ARG(2) + 8) == 8 ? 120 : 1); SET(DI_OK); return; }
 		SET(DIERR_UNSUPPORTED);
 		return;
 	}
