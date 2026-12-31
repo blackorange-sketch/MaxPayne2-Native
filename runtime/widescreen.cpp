@@ -358,6 +358,24 @@ std::string guestFormat(uint32_t fmt, uint32_t args)
 // written next to it (diagnostics of the HUD and the crosshair)
 static std::chrono::steady_clock::time_point clickAt;   // the last click of the fire button the game took
 static int clickShots = 0;
+// The crosshair is a small 3D object, scaled by distance / ScreenSizeDistance (globalconfig.txt) to keep its size on the
+// screen; X_Math's inverse gives 0 for 0, so a ScreenSizeDistance of 0 (or a transform that came out empty) draws it as a
+// single point: nothing to see. Then it gets the usual size. X_Crosshair: +08h rotation, +9Ch distance, +A4h attributes
+static void sizeCrosshair(uint32_t self, uint32_t obj)
+{
+	constexpr float USUAL = 7.0f;       // about 10 of the screen's 640 units
+	uint32_t m = obj + 0x38, attr = g32(self + 0xA4);
+	float dist = gf(self + 0x9C), biggest = 0, turn = 0;
+	for (uint32_t k = 0; k < 9; k++) { biggest = std::max(biggest, fabsf(gf(m + k * 4))); turn = std::max(turn, fabsf(gf(self + 8 + k * 4))); }
+	static float said = -1;
+	if (said != biggest && (said < 0 || (said == 0) != (biggest == 0)))
+	{
+		said = biggest;
+		rt::log("crosshair: largest matrix element %g, rotation %g, distance %g, ScreenSizeDistance %g, CastLength %g", biggest, turn, dist, attr ? gf(attr + 0x58) : -1.0f, attr ? gf(attr + 0x54) : -1.0f);
+	}
+	if (biggest > 1e-5f || turn < 1e-3f || !(dist > 0)) return;
+	for (uint32_t k = 0; k < 9; k++) sf(m + k * 4, gf(self + 8 + k * 4) * dist / USUAL);
+}
 static void watchCrosshair(uint32_t self, bool on)
 {
 	using clk = std::chrono::steady_clock;
@@ -463,6 +481,7 @@ void mp2_wrap(CPU* c, int id, LiftedFn real)
 		static std::unordered_map<uint64_t, uint32_t> last;
 		static int lines[8];
 		if (id == 44) watchCrosshair(self, r != 0);
+		if (id == 44 && c->r[EAX]) sizeCrosshair(self, c->r[EAX]);
 		if (id == 42 && r && arg == 0) clickAt = std::chrono::steady_clock::now();
 		uint64_t key = ((uint64_t)id << 56) ^ ((uint64_t)self << 20) ^ (hasArg ? arg : 0);
 		auto it = last.find(key);
